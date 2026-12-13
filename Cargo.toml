@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.90"
 description = "FrameTale 帧语 — Modern Desktop Video Editor"
 authors = ["FrameTale"]
-license = "Apache-2.0"
+license = "MIT"
 
 [dependencies]
 gpui = "0.3.0"
