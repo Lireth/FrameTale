@@ -1,0 +1,303 @@
+//! 媒体库面板：分类、搜索、导入入口、素材列表。
+
+use gpui::prelude::*;
+use gpui::{div, px, Div, Entity, InteractiveElement, Stateful};
+
+use crate::core::icons::{icon, Icon};
+use crate::core::state::{AppState, Selection};
+use crate::core::theme::{metrics, radius, weight, Theme, FONT_MONO};
+use crate::media::model::{MediaAsset, MediaFilter, MediaKind};
+use crate::ui::widgets::button::small_button;
+use crate::ui::widgets::element_id;
+use crate::ui::widgets::text_field::TextField;
+use crate::ui::workbench::Workbench;
+
+/// 素材卡片宽度（两列布局）。
+const CARD_W: f32 = 124.0;
+/// 缩略图高度。
+const THUMB_H: f32 = 63.0;
+
+/// 渲染媒体库面板。
+pub fn render(
+    state: &AppState,
+    theme: &Theme,
+    search: &Entity<TextField>,
+    cx: &mut gpui::Context<Workbench>,
+) -> Div {
+    let library = div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .w(px(metrics::MEDIA_W))
+        .h_full()
+        .flex_shrink_0()
+        .bg(theme.bg_panel)
+        .border_r_1()
+        .border_color(theme.border)
+        .p(px(12.0));
+
+    // 面板头
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(16.0))
+                .font_weight(weight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child("媒体库"),
+        )
+        .child(
+            small_button("import-media", theme, "导入素材", Some(Icon::Import), true).on_click(
+                cx.listener(|this, _event, window, cx| {
+                    this.dispatch(crate::core::commands::CommandId::ImportMedia, window, cx);
+                }),
+            ),
+        );
+
+    // 搜索框
+    let search_row = div().child(search.clone());
+
+    // 分类标签
+    let mut tabs = div()
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .h(px(28.0))
+        .p(px(2.0))
+        .w_full()
+        .rounded(px(radius::CONTROL))
+        .bg(theme.bg_input);
+
+    for filter in [
+        MediaFilter::All,
+        MediaFilter::Video,
+        MediaFilter::Audio,
+        MediaFilter::Image,
+    ] {
+        let active = state.media.filter == filter;
+        let count = state.media.count_of(filter);
+        let idle_color = theme.text_secondary;
+        let hover_color = theme.text_primary;
+        let tab = div()
+            .id(("media-tab", filter as usize))
+            .flex_1()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .rounded(px(radius::CLIP))
+            .text_size(px(12.0))
+            .text_color(if active {
+                theme.text_primary
+            } else {
+                idle_color
+            })
+            .bg(if active {
+                theme.bg_panel_2
+            } else {
+                theme.bg_input
+            })
+            .cursor_pointer()
+            .hover(move |style| style.text_color(hover_color))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.set_filter(filter, cx);
+            }))
+            .child(filter.label())
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(theme.text_disabled)
+                    .child(count.to_string()),
+            );
+        tabs = tabs.child(tab);
+    }
+
+    // 素材列表（搜索关键词由输入框实体持有）
+    let query = search.read(cx).text().to_string();
+    let assets = state.media.filtered(&query);
+    let mut list = div()
+        .id("media-list")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll();
+
+    if assets.is_empty() {
+        list = list.child(empty_state(&query, theme, cx));
+    } else {
+        let mut grid = div().flex().flex_wrap().gap(px(8.0));
+        for asset in &assets {
+            let selected = matches!(state.selection, Selection::Asset(id) if id == asset.id);
+            grid = grid.child(asset_card(asset, selected, theme, cx));
+        }
+        list = list.child(grid);
+    }
+
+    let total = assets.len();
+    let footer_text = if query.trim().is_empty() {
+        format!("共 {total} 项素材")
+    } else {
+        format!("筛选出 {total} 项素材")
+    };
+
+    library
+        .child(header)
+        .child(search_row)
+        .child(tabs)
+        .child(div().h(px(1.0)).w_full().bg(theme.border).flex_shrink_0())
+        .child(list)
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(theme.text_disabled)
+                .child(footer_text),
+        )
+}
+
+fn asset_card(
+    asset: &MediaAsset,
+    selected: bool,
+    theme: &Theme,
+    cx: &mut gpui::Context<Workbench>,
+) -> Stateful<Div> {
+    let thumb_bg = thumb_tint(asset.kind);
+    let asset_id = asset.id;
+    let hover_bg = theme.bg_panel_2;
+    let name = asset.name.clone();
+    let meta = asset.meta_line();
+
+    let mut card = div()
+        .id(element_id("asset", asset_id))
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .p(px(6.0))
+        .w(px(CARD_W))
+        .rounded(px(radius::CONTROL))
+        .bg(if selected {
+            theme.bg_panel_2
+        } else {
+            theme.bg_panel
+        })
+        .border_1()
+        .border_color(if selected {
+            theme.accent
+        } else {
+            theme.bg_panel
+        })
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_bg))
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.select_asset(asset_id, cx);
+        }))
+        .child(
+            div()
+                .h(px(THUMB_H))
+                .w_full()
+                .rounded(px(radius::CLIP))
+                .bg(thumb_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(asset.kind.icon(), 18.0, theme.text_disabled)),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.text_primary)
+                .truncate()
+                .child(name),
+        )
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(theme.text_secondary)
+                .truncate()
+                .child(meta),
+        );
+
+    if selected {
+        card = card.border_1().border_color(theme.accent);
+    }
+
+    card
+}
+
+fn thumb_tint(kind: MediaKind) -> gpui::Rgba {
+    match kind {
+        MediaKind::Video => gpui::rgb(0x2C3B4B),
+        MediaKind::Audio => gpui::rgb(0x293E39),
+        MediaKind::Image => gpui::rgb(0x333A45),
+    }
+}
+
+fn empty_state(query: &str, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
+    let searching = !query.trim().is_empty();
+    let (title, hint) = if searching {
+        ("没有匹配的素材", "试试其他关键词，或清空搜索")
+    } else {
+        ("媒体库为空", "导入视频、音频或图片开始创作")
+    };
+
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .w_full()
+        .py(px(40.0))
+        .rounded(px(radius::PANEL))
+        .border_1()
+        .border_dashed()
+        .border_color(theme.border)
+        .child(icon(Icon::Folder, 24.0, theme.text_disabled))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.text_primary)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.text_disabled)
+                .child(hint),
+        );
+
+    if !searching {
+        card = card.child(
+            div().mt(px(4.0)).child(
+                div()
+                    .id("empty-import")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(radius::CONTROL))
+                    .bg(theme.bg_panel_2)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(px(12.0))
+                    .text_color(theme.text_primary)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.dispatch(crate::core::commands::CommandId::ImportMedia, window, cx);
+                    }))
+                    .child(icon(Icon::Import, 14.0, theme.text_secondary))
+                    .child("导入素材"),
+            ),
+        );
+    }
+
+    card
+}

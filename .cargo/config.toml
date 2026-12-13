@@ -1,0 +1,12 @@
+# 依赖镜像配置（可选）。
+#
+# 说明：
+# - 该配置只影响依赖下载地址，不改变 Cargo.lock 中记录的 crates.io 包身份与校验和。
+# - 如所在网络访问 crates.io 速度正常，可安全删除本文件后执行 `cargo build`。
+# - 删除后如需重新构建，cargo 会从 crates.io 重新下载依赖。
+
+[source.crates-io]
+replace-with = "rsproxy"
+
+[source.rsproxy]
+registry = "sparse+https://rsproxy.cn/index/"

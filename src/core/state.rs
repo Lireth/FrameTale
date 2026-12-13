@@ -1,0 +1,190 @@
+//! 全局应用状态。
+//!
+//! 工作台的唯一数据源：项目、媒体库、时间线、选择、播放与历史。
+//! 所有面板只读取这里的数据，通过命令层修改。
+
+use std::time::Instant;
+
+use uuid::Uuid;
+
+use crate::core::history::{History, Snapshot};
+use crate::engine::probe::Ffprobe;
+use crate::media::model::MediaLibrary;
+use crate::project::model::Project;
+use crate::timeline::model::{Clip, Timeline, Track};
+use crate::utils::clock::now_ms;
+
+/// 当前选中对象。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Selection {
+    #[default]
+    None,
+    Asset(Uuid),
+    Track(Uuid),
+    Clip {
+        track_id: Uuid,
+        clip_id: Uuid,
+    },
+}
+
+impl Selection {
+    /// 是否选中了片段。
+    pub fn clip_id(&self) -> Option<Uuid> {
+        match self {
+            Selection::Clip { clip_id, .. } => Some(*clip_id),
+            _ => None,
+        }
+    }
+}
+
+/// 面板可见性。
+#[derive(Clone, Copy, Debug)]
+pub struct PanelVisibility {
+    pub media: bool,
+    pub inspector: bool,
+    pub timeline: bool,
+    pub status_bar: bool,
+}
+
+impl Default for PanelVisibility {
+    fn default() -> Self {
+        Self {
+            media: true,
+            inspector: true,
+            timeline: true,
+            status_bar: true,
+        }
+    }
+}
+
+/// 全局应用状态。
+pub struct AppState {
+    pub project: Project,
+    pub media: MediaLibrary,
+    pub timeline: Timeline,
+    pub selection: Selection,
+    pub playing: bool,
+    pub dirty: bool,
+    pub history: History,
+    pub panes: PanelVisibility,
+    pub ffprobe: Option<Ffprobe>,
+    pub started_at: Instant,
+    pub last_saved_at_ms: Option<u64>,
+    /// 播放循环令牌，用于保证同一时刻只有一条播放任务。
+    pub play_token: u64,
+}
+
+impl AppState {
+    /// 创建初始状态。
+    pub fn new(project: Project, ffprobe: Option<Ffprobe>) -> Self {
+        Self {
+            project,
+            media: MediaLibrary::new(),
+            timeline: Timeline::new_default(),
+            selection: Selection::None,
+            playing: false,
+            dirty: false,
+            history: History::new(64),
+            panes: PanelVisibility::default(),
+            ffprobe,
+            started_at: Instant::now(),
+            last_saved_at_ms: None,
+            play_token: 0,
+        }
+    }
+
+    /// 生成快照。
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            project: self.project.clone(),
+            media: self.media.clone(),
+            timeline: self.timeline.clone(),
+        }
+    }
+
+    /// 在修改前记录快照。
+    pub fn begin_change(&mut self) {
+        let snapshot = self.snapshot();
+        self.history.record(snapshot);
+    }
+
+    /// 标记项目已修改。
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.project.modified_at_ms = now_ms();
+    }
+
+    /// 恢复快照。
+    pub fn restore(&mut self, snapshot: Snapshot) {
+        self.project = snapshot.project;
+        self.media = snapshot.media;
+        self.timeline = snapshot.timeline;
+        self.selection = Selection::None;
+        self.dirty = true;
+    }
+
+    /// 撤销一步。
+    pub fn undo(&mut self) -> bool {
+        let current = self.snapshot();
+        match self.history.undo(current) {
+            Some(snapshot) => {
+                self.restore(snapshot);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 重做一步。
+    pub fn redo(&mut self) -> bool {
+        let current = self.snapshot();
+        match self.history.redo(current) {
+            Some(snapshot) => {
+                self.restore(snapshot);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 播放时长：时间线内容时长。
+    pub fn playback_duration_ms(&self) -> i64 {
+        self.timeline.content_duration_ms()
+    }
+
+    /// 播放头所在位置的片段（用于预览信息展示）。
+    ///
+    /// 优先返回主视频轨道上的片段，其次才是叠加层，符合预览画面的直觉。
+    pub fn clip_at_playhead(&self) -> Option<(&Track, &Clip)> {
+        let playhead = self.timeline.playhead_ms;
+        let by_kind = |kind: crate::timeline::model::TrackKind| {
+            self.timeline.tracks.iter().find_map(|track| {
+                if track.kind != kind {
+                    return None;
+                }
+                track
+                    .clips
+                    .iter()
+                    .find(|clip| clip.start_ms <= playhead && clip.end_ms() > playhead)
+                    .map(|clip| (track, clip))
+            })
+        };
+
+        by_kind(crate::timeline::model::TrackKind::Video)
+            .or_else(|| by_kind(crate::timeline::model::TrackKind::Overlay))
+    }
+
+    /// 项目名 + 未保存标记。
+    pub fn project_title(&self) -> String {
+        if self.dirty {
+            format!("{} •", self.project.name)
+        } else {
+            self.project.name.clone()
+        }
+    }
+
+    /// 运行时长（秒）。
+    pub fn uptime_seconds(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+}

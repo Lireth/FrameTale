@@ -1,0 +1,301 @@
+//! 命令管理机制。
+//!
+//! 每个可执行动作都有唯一的 `CommandId`、显示名、快捷键与可用性。
+//! 可用性分为三类：可用 / 禁用（附原因）/ 未实现（附原因）。
+//! UI 必须按真实状态渲染，禁止把未实现能力显示为成功。
+
+use crate::core::state::AppState;
+
+/// 顶部菜单。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuId {
+    File,
+    Edit,
+    Project,
+    Timeline,
+    View,
+    Help,
+}
+
+impl MenuId {
+    /// 菜单标题。
+    pub fn label(self) -> &'static str {
+        match self {
+            MenuId::File => "文件",
+            MenuId::Edit => "编辑",
+            MenuId::Project => "项目",
+            MenuId::Timeline => "时间线",
+            MenuId::View => "视图",
+            MenuId::Help => "帮助",
+        }
+    }
+
+    /// 全部菜单（顺序即渲染顺序）。
+    pub fn all() -> [MenuId; 6] {
+        [
+            MenuId::File,
+            MenuId::Edit,
+            MenuId::Project,
+            MenuId::Timeline,
+            MenuId::View,
+            MenuId::Help,
+        ]
+    }
+}
+
+/// 全部命令。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandId {
+    NewProject,
+    OpenProject,
+    LoadSampleProject,
+    SaveProject,
+    SaveProjectAs,
+    ImportMedia,
+    ExportVideo,
+    Quit,
+    Undo,
+    Redo,
+    FocusSearch,
+    SplitClip,
+    DeleteClip,
+    ProjectSettings,
+    ProjectInfo,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    AddTrack,
+    ToggleSnap,
+    ToggleMediaPanel,
+    ToggleInspector,
+    ToggleTimeline,
+    ToggleStatusBar,
+    Shortcuts,
+    About,
+}
+
+/// 命令可用性。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    /// 已实现且当前可用。
+    Ready,
+    /// 已实现但当前条件不满足。
+    Disabled(&'static str),
+    /// 尚未实现。
+    NotImplemented(&'static str),
+}
+
+impl Availability {
+    /// 是否可点击执行。
+    pub fn is_ready(self) -> bool {
+        matches!(self, Availability::Ready)
+    }
+
+    /// 是否属于“已实现”。
+    pub fn is_implemented(self) -> bool {
+        !matches!(self, Availability::NotImplemented(_))
+    }
+}
+
+impl CommandId {
+    /// 命令显示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            CommandId::NewProject => "新建项目",
+            CommandId::OpenProject => "打开项目…",
+            CommandId::LoadSampleProject => "载入示例项目",
+            CommandId::SaveProject => "保存项目",
+            CommandId::SaveProjectAs => "另存为…",
+            CommandId::ImportMedia => "导入素材…",
+            CommandId::ExportVideo => "导出视频…",
+            CommandId::Quit => "退出帧语",
+            CommandId::Undo => "撤销",
+            CommandId::Redo => "重做",
+            CommandId::FocusSearch => "搜索素材",
+            CommandId::SplitClip => "分割片段",
+            CommandId::DeleteClip => "删除片段",
+            CommandId::ProjectSettings => "项目设置…",
+            CommandId::ProjectInfo => "项目信息…",
+            CommandId::ZoomIn => "放大时间线",
+            CommandId::ZoomOut => "缩小时间线",
+            CommandId::ZoomReset => "重置缩放",
+            CommandId::AddTrack => "添加轨道…",
+            CommandId::ToggleSnap => "吸附",
+            CommandId::ToggleMediaPanel => "媒体库",
+            CommandId::ToggleInspector => "属性面板",
+            CommandId::ToggleTimeline => "时间线",
+            CommandId::ToggleStatusBar => "状态栏",
+            CommandId::Shortcuts => "快捷键一览…",
+            CommandId::About => "关于帧语",
+        }
+    }
+
+    /// 快捷键提示文本。
+    pub fn shortcut(self) -> Option<&'static str> {
+        match self {
+            CommandId::NewProject => Some("Ctrl N"),
+            CommandId::OpenProject => Some("Ctrl O"),
+            CommandId::SaveProject => Some("Ctrl S"),
+            CommandId::SaveProjectAs => Some("Ctrl Shift S"),
+            CommandId::ImportMedia => Some("Ctrl I"),
+            CommandId::ExportVideo => Some("Ctrl E"),
+            CommandId::Undo => Some("Ctrl Z"),
+            CommandId::Redo => Some("Ctrl Shift Z"),
+            CommandId::FocusSearch => Some("Ctrl F"),
+            CommandId::DeleteClip => Some("Delete"),
+            CommandId::SplitClip => Some("Ctrl B"),
+            CommandId::ZoomIn => Some("Ctrl +"),
+            CommandId::ZoomOut => Some("Ctrl -"),
+            CommandId::ZoomReset => Some("Ctrl 0"),
+            _ => None,
+        }
+    }
+
+    /// 计算当前可用性。
+    pub fn availability(self, state: &AppState) -> Availability {
+        match self {
+            CommandId::NewProject => {
+                if state.dirty {
+                    Availability::Disabled("当前项目有未保存的更改")
+                } else {
+                    Availability::Ready
+                }
+            }
+            CommandId::OpenProject
+            | CommandId::LoadSampleProject
+            | CommandId::SaveProject
+            | CommandId::SaveProjectAs
+            | CommandId::ImportMedia
+            | CommandId::FocusSearch
+            | CommandId::ProjectInfo
+            | CommandId::Shortcuts
+            | CommandId::About
+            | CommandId::Quit => Availability::Ready,
+            CommandId::ExportVideo => Availability::NotImplemented("导出管线将在剪辑引擎阶段接入"),
+            CommandId::Undo => {
+                if state.history.can_undo() {
+                    Availability::Ready
+                } else {
+                    Availability::Disabled("没有可撤销的操作")
+                }
+            }
+            CommandId::Redo => {
+                if state.history.can_redo() {
+                    Availability::Ready
+                } else {
+                    Availability::Disabled("没有可重做的操作")
+                }
+            }
+            CommandId::SplitClip => {
+                if state.selection.clip_id().is_some() {
+                    Availability::NotImplemented("片段分割将在剪辑引擎阶段接入")
+                } else {
+                    Availability::Disabled("未选择片段")
+                }
+            }
+            CommandId::DeleteClip => match state.selection.clip_id() {
+                Some(_) => Availability::Ready,
+                None => Availability::Disabled("未选择片段"),
+            },
+            CommandId::ProjectSettings => {
+                Availability::NotImplemented("项目参数编辑将在导出阶段接入")
+            }
+            CommandId::ZoomIn => {
+                if state.timeline.can_zoom_in() {
+                    Availability::Ready
+                } else {
+                    Availability::Disabled("已到最大缩放")
+                }
+            }
+            CommandId::ZoomOut => {
+                if state.timeline.can_zoom_out() {
+                    Availability::Ready
+                } else {
+                    Availability::Disabled("已到最小缩放")
+                }
+            }
+            CommandId::ZoomReset => Availability::Ready,
+            CommandId::AddTrack => Availability::NotImplemented("轨道管理将在时间线编辑阶段接入"),
+            CommandId::ToggleSnap => Availability::NotImplemented("吸附将在拖拽剪辑接入后生效"),
+            CommandId::ToggleMediaPanel => Availability::Ready,
+            CommandId::ToggleInspector => Availability::Ready,
+            CommandId::ToggleTimeline => Availability::Ready,
+            CommandId::ToggleStatusBar => Availability::Ready,
+        }
+    }
+}
+
+/// 菜单项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuEntry {
+    Command(CommandId),
+    Separator,
+}
+
+/// 返回某个菜单的条目定义。
+pub fn menu_entries(menu: MenuId) -> &'static [MenuEntry] {
+    use CommandId::*;
+    use MenuEntry::*;
+
+    match menu {
+        MenuId::File => &[
+            Command(NewProject),
+            Command(OpenProject),
+            Command(LoadSampleProject),
+            Separator,
+            Command(SaveProject),
+            Command(SaveProjectAs),
+            Separator,
+            Command(ImportMedia),
+            Command(ExportVideo),
+            Separator,
+            Command(Quit),
+        ],
+        MenuId::Edit => &[
+            Command(Undo),
+            Command(Redo),
+            Separator,
+            Command(FocusSearch),
+            Separator,
+            Command(SplitClip),
+            Command(DeleteClip),
+        ],
+        MenuId::Project => &[Command(ProjectInfo), Command(ProjectSettings)],
+        MenuId::Timeline => &[
+            Command(ZoomIn),
+            Command(ZoomOut),
+            Command(ZoomReset),
+            Separator,
+            Command(AddTrack),
+            Command(ToggleSnap),
+        ],
+        MenuId::View => &[
+            Command(ToggleMediaPanel),
+            Command(ToggleInspector),
+            Command(ToggleTimeline),
+            Command(ToggleStatusBar),
+        ],
+        MenuId::Help => &[Command(Shortcuts), Command(About)],
+    }
+}
+
+/// 生成快捷键一览所需的命令列表（只包含有快捷键的命令）。
+pub fn shortcuts() -> Vec<CommandId> {
+    use CommandId::*;
+    vec![
+        NewProject,
+        OpenProject,
+        SaveProject,
+        SaveProjectAs,
+        ImportMedia,
+        ExportVideo,
+        Undo,
+        Redo,
+        FocusSearch,
+        SplitClip,
+        DeleteClip,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+    ]
+}

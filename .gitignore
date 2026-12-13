@@ -1,0 +1,29 @@
+# ── Rust / Cargo ──────────────────────────────────────────────
+# 构建产物（cargo build / check / test）
+/target/
+**/*.rs.bk
+# 仓库内本地 CARGO_HOME（使用依赖缓存时产生）
+/.cargo-home/
+# MSVC 调试符号
+*.pdb
+# 注意：Cargo.lock 需要提交，请勿忽略
+
+# ── 本地运行产物 ──────────────────────────────────────────────
+# 日志（如 cargo run > run.log）
+*.log
+# 应用保存的工程文件，以及原子写入过程中的临时文件（见 src/project/persistence.rs）
+*.frametale
+*.frametale.tmp
+# 本地放置的 ffprobe.exe 等外部工具（程序会在 ./tools 下查找）
+/tools/
+
+# ── 开发辅助 ──────────────────────────────────────────────────
+# UI 截图与临时文件
+/.screenshots/
+
+# ── 编辑器 / 操作系统 ─────────────────────────────────────────
+.idea/
+*.iml
+.vscode/
+Thumbs.db
+desktop.ini

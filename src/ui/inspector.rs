@@ -1,0 +1,510 @@
+//! 右侧属性检查器：按当前选择展示素材信息、视频 / 音频属性与片段位置。
+
+use gpui::prelude::*;
+use gpui::{div, px, Div, InteractiveElement};
+
+use crate::core::icons::{icon, Icon};
+use crate::core::state::{AppState, Selection};
+use crate::core::theme::{metrics, radius, weight, Theme, FONT_MONO};
+use crate::media::model::MediaAsset;
+use crate::timeline::model::{Clip, Track, TrackKind};
+use crate::ui::widgets::button::icon_button;
+use crate::ui::workbench::Workbench;
+use crate::utils::clock::format_timestamp;
+use crate::utils::format::format_bytes;
+use crate::utils::timecode::{format_clock, format_duration, format_timecode};
+
+/// 渲染属性面板。
+pub fn render(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
+    let panel = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w(px(metrics::INSPECTOR_W))
+        .h_full()
+        .flex_shrink_0()
+        .bg(theme.bg_panel)
+        .border_l_1()
+        .border_color(theme.border)
+        .p(px(12.0))
+        .overflow_hidden();
+
+    let has_selection = !matches!(state.selection, Selection::None);
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(22.0))
+        .child(
+            div()
+                .text_size(px(16.0))
+                .font_weight(weight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child("属性"),
+        )
+        .child(if has_selection {
+            icon_button("inspector-reset", theme, Icon::Reset, true, false).on_click(cx.listener(
+                |this, _event, _window, cx| {
+                    this.clear_selection(cx);
+                },
+            ))
+        } else {
+            icon_button("inspector-reset", theme, Icon::Reset, false, false)
+        });
+
+    let mut body = div()
+        .id("inspector-body")
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll();
+
+    match state.selection {
+        Selection::None => {
+            body = body.child(empty_state(theme));
+        }
+        Selection::Asset(id) => {
+            if let Some(asset) = state.media.find(id) {
+                body = body
+                    .child(object_card(
+                        theme,
+                        asset.name.clone(),
+                        format!("{}素材", asset.kind.label()),
+                        asset.kind.icon(),
+                    ))
+                    .child(divider(theme))
+                    .child(asset_sections(asset, theme));
+            } else {
+                body = body.child(empty_state(theme));
+            }
+        }
+        Selection::Track(id) => {
+            if let Some(track) = state.timeline.track(id) {
+                let icon = match track.kind {
+                    TrackKind::Overlay => Icon::Layers,
+                    TrackKind::Video => Icon::Film,
+                    TrackKind::Audio => Icon::Audio,
+                };
+                let kind_label = match track.kind {
+                    TrackKind::Overlay => "叠加轨道",
+                    TrackKind::Video => "主视频轨道",
+                    TrackKind::Audio => "音频轨道",
+                };
+                body = body
+                    .child(object_card(
+                        theme,
+                        track.name.clone(),
+                        kind_label.to_string(),
+                        icon,
+                    ))
+                    .child(divider(theme))
+                    .child(track_sections(state, track, theme));
+            } else {
+                body = body.child(empty_state(theme));
+            }
+        }
+        Selection::Clip { clip_id, .. } => {
+            if let Some((track, clip)) = state.timeline.find_clip(clip_id) {
+                body = body
+                    .child(object_card(
+                        theme,
+                        clip.name.clone(),
+                        format!("{}片段 · {}", clip.kind.label(), track.name),
+                        clip.kind.icon(),
+                    ))
+                    .child(divider(theme))
+                    .child(clip_sections(state, track, clip, theme));
+            } else {
+                body = body.child(empty_state(theme));
+            }
+        }
+    }
+
+    panel.child(header).child(body)
+}
+
+fn empty_state(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .w_full()
+        .py(px(40.0))
+        .rounded(px(radius::PANEL))
+        .border_1()
+        .border_dashed()
+        .border_color(theme.border)
+        .child(icon(Icon::Grid, 22.0, theme.text_disabled))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child("未选择任何对象"),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.text_disabled)
+                .child("在媒体库或时间线中选择一项"),
+        )
+}
+
+fn object_card(theme: &Theme, name: String, subtitle: String, kind: Icon) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .p(px(6.0))
+        .rounded(px(radius::CONTROL))
+        .bg(theme.bg_panel_2)
+        .child(
+            div()
+                .w(px(42.0))
+                .h(px(24.0))
+                .flex_shrink_0()
+                .rounded(px(3.0))
+                .bg(theme.bg_input)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(kind, 14.0, theme.text_secondary)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(weight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .truncate()
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(theme.text_secondary)
+                        .truncate()
+                        .child(subtitle),
+                ),
+        )
+}
+
+fn divider(theme: &Theme) -> Div {
+    div().h(px(1.0)).w_full().bg(theme.border).flex_shrink_0()
+}
+
+fn section_title(theme: &Theme, title: &str) -> Div {
+    div()
+        .pt(px(6.0))
+        .text_size(px(11.0))
+        .font_weight(weight::MEDIUM)
+        .text_color(theme.text_secondary)
+        .child(title.to_string())
+}
+
+fn prop_row(theme: &Theme, label: &str, value: String, mono: bool) -> Div {
+    let mut value_el = div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(px(12.0))
+        .text_color(theme.text_primary)
+        .text_align(gpui::TextAlign::Right);
+
+    if mono {
+        value_el = value_el.font_family(FONT_MONO);
+    }
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(20.0))
+        .child(
+            div()
+                .w(px(88.0))
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child(label.to_string()),
+        )
+        .child(value_el.child(value))
+}
+
+fn asset_sections(asset: &MediaAsset, theme: &Theme) -> Div {
+    let mut sections = div().flex().flex_col().gap(px(3.0));
+
+    sections = sections
+        .child(section_title(theme, "素材信息"))
+        .child(prop_row(
+            theme,
+            "类型",
+            asset.kind.label().to_string(),
+            false,
+        ))
+        .child(prop_row(
+            theme,
+            "时长",
+            asset
+                .duration_ms
+                .map(format_duration)
+                .unwrap_or_else(|| "未知".to_string()),
+            true,
+        ))
+        .child(prop_row(theme, "大小", format_bytes(asset.file_size), true))
+        .child(prop_row(
+            theme,
+            "导入时间",
+            format_timestamp(asset.imported_at_ms),
+            true,
+        ));
+
+    if asset.kind != crate::media::model::MediaKind::Audio {
+        sections = sections
+            .child(divider(theme))
+            .child(section_title(theme, "视频信息"))
+            .child(prop_row(theme, "分辨率", asset.resolution_label(), true))
+            .child(prop_row(theme, "帧率", asset.fps_label(), true))
+            .child(prop_row(
+                theme,
+                "编码",
+                asset
+                    .video_codec
+                    .clone()
+                    .unwrap_or_else(|| "未知".to_string()),
+                true,
+            ));
+    }
+
+    let has_audio =
+        asset.audio_codec.is_some() || asset.kind == crate::media::model::MediaKind::Audio;
+    if has_audio {
+        sections = sections
+            .child(divider(theme))
+            .child(section_title(theme, "音频信息"))
+            .child(prop_row(
+                theme,
+                "声道",
+                match asset.channels {
+                    Some(1) => "单声道 1.0".to_string(),
+                    Some(2) => "立体声 2.0".to_string(),
+                    Some(n) => format!("{n} 声道"),
+                    None => "未知".to_string(),
+                },
+                false,
+            ))
+            .child(prop_row(
+                theme,
+                "采样率",
+                asset
+                    .sample_rate
+                    .map(|rate| format!("{:.1} kHz", rate as f64 / 1000.0))
+                    .unwrap_or_else(|| "未知".to_string()),
+                true,
+            ))
+            .child(prop_row(
+                theme,
+                "编码",
+                asset
+                    .audio_codec
+                    .clone()
+                    .unwrap_or_else(|| "未知".to_string()),
+                true,
+            ));
+    }
+
+    sections = sections
+        .child(divider(theme))
+        .child(section_title(theme, "文件"))
+        .child(prop_row(theme, "位置", path_label(asset), true))
+        .child(prop_row(
+            theme,
+            "状态",
+            if asset.path.as_os_str().is_empty() {
+                "占位素材".to_string()
+            } else if asset.file_exists() {
+                "已找到源文件".to_string()
+            } else {
+                "源文件缺失".to_string()
+            },
+            false,
+        ));
+
+    if let Some(note) = &asset.note {
+        sections = sections.child(note_row(theme, note));
+    }
+
+    sections
+}
+
+fn path_label(asset: &MediaAsset) -> String {
+    if asset.path.as_os_str().is_empty() {
+        "—".to_string()
+    } else {
+        asset.path.to_string_lossy().to_string()
+    }
+}
+
+fn track_sections(state: &AppState, track: &Track, theme: &Theme) -> Div {
+    let kind_label = match track.kind {
+        TrackKind::Overlay => "叠加层",
+        TrackKind::Video => "主视频",
+        TrackKind::Audio => "音频",
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(section_title(theme, "轨道信息"))
+        .child(prop_row(theme, "类型", kind_label.to_string(), false))
+        .child(prop_row(
+            theme,
+            "片段数",
+            track.clips.len().to_string(),
+            true,
+        ))
+        .child(prop_row(
+            theme,
+            "内容时长",
+            format_clock(track.content_end_ms()),
+            true,
+        ))
+        .child(divider(theme))
+        .child(section_title(theme, "轨道状态"))
+        .child(prop_row(
+            theme,
+            "可见",
+            if track.hidden { "已隐藏" } else { "可见" }.to_string(),
+            false,
+        ))
+        .child(prop_row(
+            theme,
+            "静音",
+            if track.muted {
+                "已静音"
+            } else {
+                "未静音"
+            }
+            .to_string(),
+            false,
+        ))
+        .child(prop_row(
+            theme,
+            "锁定",
+            if track.locked {
+                "已锁定"
+            } else {
+                "未锁定"
+            }
+            .to_string(),
+            false,
+        ))
+        .child(
+            div()
+                .pt(px(6.0))
+                .text_size(px(10.0))
+                .text_color(theme.text_disabled)
+                .child(format!(
+                    "项目帧率 {:.0} fps · 工程 {}",
+                    state.project.settings.fps,
+                    state.project.resolution_label()
+                )),
+        )
+}
+
+fn clip_sections(state: &AppState, track: &Track, clip: &Clip, theme: &Theme) -> Div {
+    let fps = state.project.settings.fps;
+    let mut sections = div().flex().flex_col().gap(px(3.0));
+
+    sections = sections
+        .child(section_title(theme, "片段位置"))
+        .child(prop_row(
+            theme,
+            "起始时间",
+            format_timecode(clip.start_ms, fps),
+            true,
+        ))
+        .child(prop_row(
+            theme,
+            "结束时间",
+            format_timecode(clip.end_ms(), fps),
+            true,
+        ))
+        .child(prop_row(
+            theme,
+            "时长",
+            format_clock(clip.duration_ms),
+            true,
+        ))
+        .child(prop_row(theme, "轨道", track.name.clone(), false))
+        .child(prop_row(
+            theme,
+            "轨道类型",
+            match track.kind {
+                TrackKind::Overlay => "叠加层",
+                TrackKind::Video => "主视频",
+                TrackKind::Audio => "音频",
+            }
+            .to_string(),
+            false,
+        ));
+
+    if let Some(asset_id) = clip.asset_id {
+        if let Some(asset) = state.media.find(asset_id) {
+            sections = sections
+                .child(divider(theme))
+                .child(section_title(theme, "源素材"))
+                .child(prop_row(theme, "名称", asset.name.clone(), false))
+                .child(prop_row(theme, "分辨率", asset.resolution_label(), true))
+                .child(prop_row(theme, "帧率", asset.fps_label(), true))
+                .child(prop_row(theme, "编码", asset.codec_label(), true));
+
+            if let Some(note) = &asset.note {
+                sections = sections.child(note_row(theme, note));
+            }
+        }
+    }
+
+    sections = sections
+        .child(divider(theme))
+        .child(section_title(theme, "画面"))
+        .child(prop_row(theme, "缩放", "100%".to_string(), true))
+        .child(prop_row(theme, "适配方式", "适应画布".to_string(), false))
+        .child(
+            div()
+                .pt(px(4.0))
+                .text_size(px(10.0))
+                .text_color(theme.text_disabled)
+                .child("画面变换与关键帧将在剪辑引擎阶段接入"),
+        );
+
+    sections
+}
+
+fn note_row(theme: &Theme, note: &str) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(6.0))
+        .mt(px(4.0))
+        .p(px(6.0))
+        .rounded(px(radius::CONTROL))
+        .bg(theme.bg_input)
+        .child(icon(Icon::Info, 12.0, theme.warning))
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(10.0))
+                .text_color(theme.text_secondary)
+                .child(note.to_string()),
+        )
+}
