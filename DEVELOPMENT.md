@@ -130,18 +130,31 @@ ffmpeg 查找顺序相同，环境变量为 `FRAMETALE_FFMPEG`。
 ## 8. 项目格式与保存
 
 - 统一扩展名 `.frametale`，文档顶层包含 `schema_version`、`project`、`media`、`timeline`；
-- `schema_version` 当前为 2，`persistence::migrate` 负责把旧版本升级到当前版本（v1 → v2 补齐素材文件状态字段），未来新增版本只需追加一个分支；
+- `schema_version` 当前为 3，`persistence::migrate` 负责把旧版本升级到当前版本（v1 → v2 补齐素材文件状态字段，v2 → v3 补齐片段源入点），未来新增版本只需追加一个分支；
 - 保存流程：同目录临时文件 → `sync_all` → 尽力备份 `.bak` → 原子 `rename` 替换，失败时清理临时文件并如实返回错误；
 - 项目 JSON 只记录素材路径与元数据，不内嵌媒体二进制；`Project::path` 为运行期字段，不写入文件；
 - 最近打开列表保存在 `%APPDATA%\FrameTale\recent-projects.json`，最多 10 条，文件缺失的条目在界面中标注；
 - `project_service::autosave` 为自动保存预留接口（写入 `%LOCALAPPDATA%\FrameTale\autosave\<项目ID>.frametale`，不改动主文件）。
 
-## 9. 时间线渲染
+## 9. 时间线编辑
 
-- 模型以毫秒计时，缩放只影响渲染换算：`ms_to_px` / `px_to_ms`。
-- 刻度步长随缩放切换（`tick_steps`），标尺刻度用 `canvas` 直接绘制四边形。
-- 片段为绝对定位元素，宽度由 `duration_ms * px_per_second` 计算。
-- 播放头贯穿刻度与全部轨道，是时间线上唯一的金色元素。
+数据模型（`timeline/model.rs`）：
+
+- 时间基准统一为整数毫秒，缩放仅影响渲染换算；
+- `Clip` 同时记录时间线位置 `start_ms`、持续时长 `duration_ms` 与源素材入点 `source_in_ms`，源出点 = 入点 + 时长；
+- `Track` 状态包含 `muted / locked / hidden`，数组顺序即界面自上而下的轨道顺序；
+- `scroll_ms`、`scroll_y_px`、`pixels_per_second` 为视图状态，其中滚动偏移不写入项目文件。
+
+编辑逻辑集中在 `services/timeline_service.rs`：加入素材、移动（可跨兼容轨道）、裁剪入点 / 出点、分割、删除、复制粘贴、复制一份、新增 / 删除轨道。所有修改只作用于数据模型，历史快照由调用方在操作前通过 `begin_change()` 记录，失败时 `discard_last_change()` 丢弃空步骤。
+
+交互（`timeline/view.rs` + `Workbench`）：
+
+- 媒体库素材可拖入时间线（带落点预览），双击可直接放到播放头；
+- 拖动片段移动、拖动左右 9px 边界裁剪；Shift 追加选择、Ctrl 切换选择，多选可整体移动；
+- 刻度与播放头可拖动定位，拖拽到视口边缘会自动横向滚动；
+- 滚轮上下滚动轨道区，Shift + 滚轮横向滚动；缩放改变时保持滚动锚点。
+
+快捷键：`Ctrl C / Ctrl V / Ctrl D` 复制、粘贴、复制一份；`Ctrl B` 在播放头分割；`Delete` 删除选中片段；`Ctrl Z / Ctrl Shift Z` 撤销重做。
 
 ## 10. 图标
 

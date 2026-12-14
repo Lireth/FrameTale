@@ -7,9 +7,9 @@ use uuid::Uuid;
 
 /// 项目文件结构版本，用于后续迁移。
 ///
-/// 版本 2 起素材携带源文件状态（`missing` / `source_modified_ms`），
-/// 旧版本文档在读取时由 `persistence::migrate` 自动升级。
-pub const PROJECT_SCHEMA_VERSION: u32 = 2;
+/// - 版本 2：素材携带源文件状态（`missing` / `source_modified_ms`）。
+/// - 版本 3：片段携带源素材入点（`source_in_ms`），支持裁剪与分割。
+pub const PROJECT_SCHEMA_VERSION: u32 = 3;
 
 /// 项目文件统一扩展名。
 pub const PROJECT_EXTENSION: &str = "frametale";

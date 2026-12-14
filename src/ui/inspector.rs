@@ -61,12 +61,12 @@ pub fn render(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>
         .min_h_0()
         .overflow_y_scroll();
 
-    match state.selection {
+    match &state.selection {
         Selection::None => {
             body = body.child(empty_state(theme));
         }
         Selection::Asset(id) => {
-            if let Some(asset) = state.media.find(id) {
+            if let Some(asset) = state.media.find(*id) {
                 body = body
                     .child(object_card(
                         theme,
@@ -81,7 +81,7 @@ pub fn render(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>
             }
         }
         Selection::Track(id) => {
-            if let Some(track) = state.timeline.track(id) {
+            if let Some(track) = state.timeline.track(*id) {
                 let icon = match track.kind {
                     TrackKind::Overlay => Icon::Layers,
                     TrackKind::Video => Icon::Film,
@@ -105,19 +105,26 @@ pub fn render(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>
                 body = body.child(empty_state(theme));
             }
         }
-        Selection::Clip { clip_id, .. } => {
-            if let Some((track, clip)) = state.timeline.find_clip(clip_id) {
-                body = body
-                    .child(object_card(
-                        theme,
-                        clip.name.clone(),
-                        format!("{}片段 · {}", clip.kind.label(), track.name),
-                        clip.kind.icon(),
-                    ))
-                    .child(divider(theme))
-                    .child(clip_sections(state, track, clip, theme));
-            } else {
+        Selection::Clips(refs) => {
+            if refs.len() == 1 {
+                let clip_ref = refs[0];
+                if let Some((track, clip)) = state.timeline.find_clip(clip_ref.clip_id) {
+                    body = body
+                        .child(object_card(
+                            theme,
+                            clip.name.clone(),
+                            format!("{}片段 · {}", clip.kind.label(), track.name),
+                            clip.kind.icon(),
+                        ))
+                        .child(divider(theme))
+                        .child(clip_sections(state, track, clip, theme));
+                } else {
+                    body = body.child(empty_state(theme));
+                }
+            } else if refs.is_empty() {
                 body = body.child(empty_state(theme));
+            } else {
+                body = body.child(multi_clip_sections(state, refs, theme));
             }
         }
     }
@@ -481,14 +488,32 @@ fn clip_sections(state: &AppState, track: &Track, clip: &Clip, theme: &Theme) ->
             format_clock(clip.duration_ms),
             true,
         ))
+        .child(prop_row(
+            theme,
+            "源入点",
+            format_timecode(clip.source_in_ms, fps),
+            true,
+        ))
+        .child(prop_row(
+            theme,
+            "源出点",
+            format_timecode(clip.source_out_ms(), fps),
+            true,
+        ))
         .child(prop_row(theme, "轨道", track.name.clone(), false))
         .child(prop_row(
             theme,
             "轨道类型",
-            match track.kind {
-                TrackKind::Overlay => "叠加层",
-                TrackKind::Video => "主视频",
-                TrackKind::Audio => "音频",
+            track.kind.label().to_string(),
+            false,
+        ))
+        .child(prop_row(
+            theme,
+            "轨道锁定",
+            if track.locked {
+                "已锁定"
+            } else {
+                "未锁定"
             }
             .to_string(),
             false,
@@ -543,4 +568,84 @@ fn note_row(theme: &Theme, note: &str) -> Div {
                 .text_color(theme.text_secondary)
                 .child(note.to_string()),
         )
+}
+
+/// 多选片段时的汇总信息。
+fn multi_clip_sections(
+    state: &AppState,
+    refs: &[crate::core::state::ClipRef],
+    theme: &Theme,
+) -> Div {
+    let mut total_ms = 0;
+    let mut tracks = std::collections::HashSet::new();
+    for clip_ref in refs {
+        if let Some(clip) = state.timeline.clip(clip_ref.track_id, clip_ref.clip_id) {
+            total_ms += clip.duration_ms;
+            tracks.insert(clip_ref.track_id);
+        }
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .p(px(6.0))
+                .rounded(px(radius::CONTROL))
+                .bg(theme.bg_panel_2)
+                .child(
+                    div()
+                        .w(px(42.0))
+                        .h(px(24.0))
+                        .flex_shrink_0()
+                        .rounded(px(3.0))
+                        .bg(theme.bg_input)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::Layers, 14.0, theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(weight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child(format!("已选择 {} 个片段", refs.len())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_secondary)
+                                .child("多选编辑"),
+                        ),
+                ),
+        )
+        .child(section_title(theme, "汇总"))
+        .child(prop_row(
+            theme,
+            "片段数量",
+            format!("{} 个", refs.len()),
+            true,
+        ))
+        .child(prop_row(theme, "总时长", format_clock(total_ms), true))
+        .child(prop_row(
+            theme,
+            "涉及轨道",
+            format!("{} 条", tracks.len()),
+            true,
+        ))
+        .child(note_row(
+            theme,
+            "拖动可整体移动；Ctrl C / Ctrl V 复制粘贴；Ctrl D 复制一份；Delete 删除",
+        ))
 }

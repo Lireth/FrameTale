@@ -134,7 +134,7 @@ pub fn render(
     } else {
         let mut grid = div().flex().flex_wrap().gap(px(8.0));
         for asset in &assets {
-            let selected = matches!(state.selection, Selection::Asset(id) if id == asset.id);
+            let selected = matches!(&state.selection, Selection::Asset(id) if *id == asset.id);
             grid = grid.child(asset_card(asset, selected, theme, cx));
         }
         list = list.child(grid);
@@ -283,9 +283,21 @@ fn asset_card(
         })
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            this.select_asset(asset_id, cx);
-        }))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                this.begin_library_pointer(asset_id, event.position, cx);
+            }),
+        )
+        .on_click(
+            cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
+                if event.click_count() >= 2 {
+                    this.quick_add_asset(asset_id, cx);
+                } else {
+                    this.select_asset(asset_id, cx);
+                }
+            }),
+        )
         .child(thumb)
         .child(
             div()

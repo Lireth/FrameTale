@@ -1,24 +1,30 @@
 //! 工作台根视图：组合各面板、分发命令、管理浮层与快捷键。
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{div, px, App, Context, Entity, FocusHandle, Focusable, Render, Subscription, Window};
+use gpui::{
+    div, px, App, Bounds, Context, Entity, FocusHandle, Focusable, MouseMoveEvent, Pixels, Point,
+    Render, ScrollDelta, ScrollEvent, Subscription, Window,
+};
 use uuid::Uuid;
 
 use crate::core::actions;
 use crate::core::commands::{Availability, CommandId, MenuId};
 use crate::core::icons::Icon;
-use crate::core::state::{AppState, Selection};
-use crate::core::theme::{Theme, FONT_UI};
+use crate::core::state::{AppState, ClipRef, Selection};
+use crate::core::theme::{metrics, Theme, FONT_UI};
 use crate::engine::playback;
 use crate::engine::probe::Ffprobe;
 use crate::engine::thumbnail::Ffmpeg;
 use crate::media::library as media_library;
 use crate::project::model::{Project, ProjectSettings};
 use crate::services::media_service::{self, ImportOutcome, ThumbnailUpdate};
-use crate::services::project_service;
+use crate::services::{project_service, timeline_service};
+use crate::timeline::model::TrackKind;
 use crate::timeline::view as timeline_view;
 use crate::ui::overlays::{self, Modal, ProjectFormMode, Toast};
 use crate::ui::widgets::text_field::TextField;
@@ -26,6 +32,52 @@ use crate::ui::{inspector, nav, preview, status_bar};
 
 /// 是否使用自绘标题栏（false 时使用 Windows 原生标题栏）。
 pub const CUSTOM_TITLEBAR: bool = true;
+
+/// 片段裁剪的边界。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrimEdge {
+    Start,
+    End,
+}
+
+/// 时间线上的拖拽状态。
+#[derive(Clone, Debug, Default)]
+pub enum TimelineDrag {
+    #[default]
+    None,
+    /// 拖动播放头。
+    Playhead,
+    /// 移动一个或多个片段。
+    Clips {
+        /// 每个片段：当前引用 + 拖拽开始时的原始起始时间。
+        origin: Vec<(ClipRef, i64)>,
+        /// 按下时指针对应的时间（毫秒）。
+        grab_ms: i64,
+        /// 本次拖拽是否已经产生过实际修改（用于只记录一次历史）。
+        changed: bool,
+    },
+    /// 拖动片段左边界。
+    TrimStart {
+        clip: ClipRef,
+        origin_start: i64,
+        grab_ms: i64,
+        changed: bool,
+    },
+    /// 拖动片段右边界。
+    TrimEnd {
+        clip: ClipRef,
+        origin_start: i64,
+        origin_end: i64,
+        grab_ms: i64,
+        changed: bool,
+    },
+    /// 从媒体库拖拽素材到时间线。
+    Library {
+        asset_id: Uuid,
+        time_ms: i64,
+        track_id: Option<Uuid>,
+    },
+}
 
 /// 新建 / 编辑项目表单的当前草稿。
 pub struct ProjectForm {
@@ -45,6 +97,10 @@ pub struct Workbench {
     toast: Option<Toast>,
     toast_token: u64,
     focus_handle: FocusHandle,
+    /// 时间线视口（刻度区域）的窗口坐标，用于把指针位置换算成时间 / 轨道。
+    timeline_ruler: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// 当前拖拽状态。
+    drag: TimelineDrag,
     /// 输入框内容变化时驱动父视图重绘。
     _search_watch: Subscription,
     _form_watch: Subscription,
@@ -97,6 +153,8 @@ impl Workbench {
             toast: None,
             toast_token: 0,
             focus_handle,
+            timeline_ruler: Rc::new(Cell::new(None)),
+            drag: TimelineDrag::None,
             _search_watch: search_watch,
             _form_watch: form_watch,
         };
@@ -195,22 +253,71 @@ impl Workbench {
                 return;
             }
             CommandId::Undo => {
+                self.drag = TimelineDrag::None;
                 if self.state.undo() {
                     self.show_toast(Toast::info("已撤销", "恢复到上一步状态"), cx);
                 }
             }
             CommandId::Redo => {
+                self.drag = TimelineDrag::None;
                 if self.state.redo() {
                     self.show_toast(Toast::info("已重做", "已恢复下一步状态"), cx);
+                }
+            }
+            CommandId::CopyClips => {
+                let count = timeline_service::copy_selection(&mut self.state);
+                if count > 0 {
+                    self.show_toast(
+                        Toast::info(
+                            format!("已复制 {count} 个片段"),
+                            "按 Ctrl V 粘贴到播放头位置",
+                        ),
+                        cx,
+                    );
+                }
+            }
+            CommandId::PasteClips => {
+                let playhead = self.state.timeline.playhead_ms;
+                self.state.begin_change();
+                match timeline_service::paste(&mut self.state, playhead) {
+                    Ok(count) => {
+                        self.state.mark_dirty();
+                        self.show_toast(
+                            Toast::info(format!("已粘贴 {count} 个片段"), "粘贴结果已选中"),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        self.state.discard_last_change();
+                        self.show_toast(Toast::warning("粘贴失败", error), cx);
+                    }
+                }
+            }
+            CommandId::DuplicateClips => {
+                self.state.begin_change();
+                match timeline_service::duplicate_selection(&mut self.state) {
+                    Ok(count) => {
+                        self.state.mark_dirty();
+                        self.show_toast(
+                            Toast::info(format!("已复制 {count} 个片段"), "副本已紧接在原片段之后"),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        self.state.discard_last_change();
+                        self.show_toast(Toast::warning("复制失败", error), cx);
+                    }
                 }
             }
             CommandId::FocusSearch => {
                 self.search
                     .update(cx, |field, cx| field.focus_and_select_all(window, cx));
             }
-            CommandId::SplitClip => {}
+            CommandId::SplitClip => {
+                self.split_at_playhead(cx);
+            }
             CommandId::DeleteClip => {
-                self.delete_selected_clip(cx);
+                self.delete_selected_clips(cx);
             }
             CommandId::ProjectSettings => {
                 self.open_project_form(ProjectFormMode::Edit, cx);
@@ -221,7 +328,9 @@ impl Workbench {
             CommandId::ZoomIn => self.state.timeline.zoom_in(),
             CommandId::ZoomOut => self.state.timeline.zoom_out(),
             CommandId::ZoomReset => self.state.timeline.zoom_reset(),
-            CommandId::AddTrack => {}
+            CommandId::AddVideoTrack => self.add_track(TrackKind::Video, cx),
+            CommandId::AddAudioTrack => self.add_track(TrackKind::Audio, cx),
+            CommandId::RemoveTrack => self.remove_selected_track(cx),
             CommandId::ToggleSnap => {}
             CommandId::ToggleMediaPanel => {
                 self.state.panes.media = !self.state.panes.media;
@@ -590,34 +699,114 @@ impl Workbench {
         cx.notify();
     }
 
-    fn delete_selected_clip(&mut self, cx: &mut Context<Self>) {
-        let Some(clip_id) = self.state.selection.clip_id() else {
-            return;
-        };
-
-        let exists = self
+    /// 删除所有选中的、且所在轨道未锁定的片段。
+    fn delete_selected_clips(&mut self, cx: &mut Context<Self>) {
+        let refs: Vec<ClipRef> = self
             .state
-            .timeline
-            .tracks
+            .selection
+            .clip_refs()
             .iter()
-            .any(|track| track.clips.iter().any(|clip| clip.id == clip_id));
-        if !exists {
+            .copied()
+            .filter(|clip_ref| {
+                self.state
+                    .timeline
+                    .track(clip_ref.track_id)
+                    .map(|track| !track.locked && track.clip(clip_ref.clip_id).is_some())
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        if refs.is_empty() {
+            self.show_toast(
+                Toast::warning("没有可删除的片段", "选中的片段可能位于锁定轨道上"),
+                cx,
+            );
             return;
         }
 
         self.state.begin_change();
-        let mut removed = None;
-        for track in &mut self.state.timeline.tracks {
-            if let Some(index) = track.clips.iter().position(|clip| clip.id == clip_id) {
-                removed = Some(track.clips.remove(index).name);
-                break;
-            }
+        let removed = timeline_service::delete_clips(&mut self.state, &refs);
+        if removed == 0 {
+            self.state.discard_last_change();
+            self.show_toast(Toast::warning("未删除任何片段", "片段可能已不存在"), cx);
+            return;
         }
 
-        if let Some(name) = removed {
-            self.state.selection = Selection::None;
-            self.state.mark_dirty();
-            self.show_toast(Toast::info("已删除片段", name), cx);
+        self.state.selection = Selection::None;
+        self.state.mark_dirty();
+        self.show_toast(
+            Toast::info(format!("已删除 {removed} 个片段"), "可撤销"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 在播放头处分割片段。
+    fn split_at_playhead(&mut self, cx: &mut Context<Self>) {
+        if timeline_service::split_targets(&self.state).is_empty() {
+            self.show_toast(
+                Toast::warning("无法分割", "请把播放头放在片段内部，或先选中要分割的片段"),
+                cx,
+            );
+            return;
+        }
+
+        self.state.begin_change();
+        let count = timeline_service::split_at_playhead(&mut self.state);
+        if count == 0 {
+            self.state.discard_last_change();
+            self.show_toast(Toast::warning("未分割任何片段", "播放头太靠近片段边缘"), cx);
+            return;
+        }
+
+        self.state.mark_dirty();
+        self.show_toast(
+            Toast::info(format!("已分割 {count} 个片段"), "分割点位于播放头"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 新增一条轨道。
+    fn add_track(&mut self, kind: TrackKind, cx: &mut Context<Self>) {
+        self.state.begin_change();
+        let track_id = timeline_service::add_track(&mut self.state, kind);
+        let visible = self.lanes_visible_height();
+        self.state.timeline.clamp_scroll_y(visible);
+        let name = self
+            .state
+            .timeline
+            .track(track_id)
+            .map(|track| track.name.clone())
+            .unwrap_or_default();
+        self.state.mark_dirty();
+        self.show_toast(
+            Toast::info(format!("已添加轨道 {name}"), "可在轨道头调整静音与锁定"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 删除当前选中的轨道。
+    fn remove_selected_track(&mut self, cx: &mut Context<Self>) {
+        let Selection::Track(track_id) = self.state.selection.clone() else {
+            return;
+        };
+        self.state.begin_change();
+        match timeline_service::remove_track(&mut self.state, track_id) {
+            Ok(()) => {
+                let visible = self.lanes_visible_height();
+                self.state.timeline.clamp_scroll_y(visible);
+                self.state.mark_dirty();
+                self.show_toast(
+                    Toast::info("已删除轨道", "轨道上的片段一并移除，可撤销"),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.state.discard_last_change();
+                self.show_toast(Toast::warning("删除轨道失败", error), cx);
+            }
         }
         cx.notify();
     }
@@ -686,10 +875,69 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 选中片段。
-    pub fn select_clip(&mut self, track_id: Uuid, clip_id: Uuid, cx: &mut Context<Self>) {
-        self.state.selection = Selection::Clip { track_id, clip_id };
+    /// 双击素材：直接放到播放头所在的兼容轨道。
+    pub fn quick_add_asset(&mut self, asset_id: Uuid, cx: &mut Context<Self>) {
+        let Some(asset) = self.state.media.find(asset_id).cloned() else {
+            return;
+        };
+        let track_id = self
+            .state
+            .timeline
+            .tracks
+            .iter()
+            .find(|track| !track.locked && track.accepts(asset.kind))
+            .map(|track| track.id);
+        let Some(track_id) = track_id else {
+            self.show_toast(
+                Toast::warning("没有可用轨道", "请先添加对应类型的轨道并解除锁定"),
+                cx,
+            );
+            return;
+        };
+
+        let start = self.state.timeline.playhead_ms;
+        if let Err(error) = timeline_service::validate_add_asset(&self.state, asset_id, track_id) {
+            self.show_toast(Toast::warning("无法加入时间线", error), cx);
+            return;
+        }
+
+        self.state.begin_change();
+        match timeline_service::add_asset_clip(&mut self.state, asset_id, track_id, start) {
+            Ok(clip_ref) => {
+                self.state.selection = Selection::Clips(vec![clip_ref]);
+                self.state.mark_dirty();
+                self.show_toast(Toast::info("素材已加入时间线", "已放置在播放头位置"), cx);
+            }
+            Err(error) => {
+                self.state.discard_last_change();
+                self.show_toast(Toast::warning("加入失败", error), cx);
+            }
+        }
         cx.notify();
+    }
+
+    /// 按修饰键更新片段选择：Shift 追加，Ctrl 切换，都不按时替换。
+    fn update_clip_selection(&mut self, clip_ref: ClipRef, modifiers: gpui::Modifiers) {
+        let mut refs = self.state.selection.clip_refs().to_vec();
+        if modifiers.shift {
+            if !refs.contains(&clip_ref) {
+                refs.push(clip_ref);
+            }
+        } else if modifiers.control {
+            if let Some(index) = refs.iter().position(|item| *item == clip_ref) {
+                refs.remove(index);
+            } else {
+                refs.push(clip_ref);
+            }
+        } else if !refs.contains(&clip_ref) {
+            refs = vec![clip_ref];
+        }
+
+        self.state.selection = if refs.is_empty() {
+            Selection::None
+        } else {
+            Selection::Clips(refs)
+        };
     }
 
     /// 选中轨道。
@@ -712,19 +960,17 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 设置时间线缩放。
+    /// 设置时间线缩放（保持当前滚动锚点）。
     pub fn set_timeline_zoom(&mut self, pps: f32, cx: &mut Context<Self>) {
+        let width = self.timeline_width();
+        let scroll_px = self.state.timeline.scroll_px();
         self.state.timeline.pixels_per_second = pps.clamp(
             crate::timeline::model::MIN_PPS,
             crate::timeline::model::MAX_PPS,
         );
-        cx.notify();
-    }
-
-    /// 按时间线像素位置移动播放头。
-    pub fn set_playhead_px(&mut self, px: f32, cx: &mut Context<Self>) {
-        let ms = self.state.timeline.px_to_ms(px.max(0.0));
-        self.state.timeline.set_playhead_ms(ms);
+        if width > 0.0 {
+            self.state.timeline.set_scroll_px(scroll_px, width);
+        }
         cx.notify();
     }
 
@@ -733,6 +979,530 @@ impl Workbench {
         let next = self.state.timeline.playhead_ms + delta_ms;
         self.state.timeline.set_playhead_ms(next);
         cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // 时间线指针交互
+    // ------------------------------------------------------------------
+
+    /// 时间线视口宽度（像素）。
+    fn timeline_width(&self) -> f32 {
+        self.timeline_ruler
+            .get()
+            .map(|bounds| f32::from(bounds.size.width))
+            .unwrap_or(0.0)
+    }
+
+    /// 指针在时间线视口中的局部坐标。
+    fn timeline_local(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
+        let bounds = self.timeline_ruler.get()?;
+        Some((
+            f32::from(position.x - bounds.left()),
+            f32::from(position.y - bounds.top()),
+        ))
+    }
+
+    /// 指针所在的轨道（落在刻度或轨道区域之外时返回 None）。
+    fn track_at(&self, position: Point<Pixels>) -> Option<Uuid> {
+        let (local_x, local_y) = self.timeline_local(position)?;
+        let width = self.timeline_width();
+        if local_x < 0.0 || local_x > width {
+            return None;
+        }
+        let mut y = local_y - metrics::RULER_H + self.state.timeline.scroll_y_px;
+        if y < 0.0 {
+            return None;
+        }
+        for track in &self.state.timeline.tracks {
+            let height = track.kind.height();
+            if y < height {
+                return Some(track.id);
+            }
+            y -= height;
+        }
+        None
+    }
+
+    /// 指针对应的时间（毫秒）。
+    fn time_at(&self, position: Point<Pixels>) -> Option<i64> {
+        let (local_x, _) = self.timeline_local(position)?;
+        let width = self.timeline_width();
+        if local_x < 0.0 || local_x > width {
+            return None;
+        }
+        Some(snap_time(self.state.timeline.view_px_to_ms(local_x).max(0)))
+    }
+
+    /// 按下刻度 / 播放头：开始拖动播放头。
+    pub fn begin_playhead_pointer(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(ms) = self.time_at(position) {
+            let width = self.timeline_width();
+            self.state.timeline.set_playhead_ms_visible(ms, width);
+        }
+        self.drag = TimelineDrag::Playhead;
+        cx.notify();
+    }
+
+    /// 按下片段：更新选择并准备移动。
+    pub fn begin_clip_pointer(
+        &mut self,
+        track_id: Uuid,
+        clip_id: Uuid,
+        position: Point<Pixels>,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let clip_ref = ClipRef::new(track_id, clip_id);
+        self.update_clip_selection(clip_ref, modifiers);
+
+        if self
+            .state
+            .timeline
+            .track(track_id)
+            .map(|track| track.locked)
+            .unwrap_or(true)
+        {
+            self.show_toast(Toast::warning("轨道已锁定", "解锁后才能移动片段"), cx);
+            cx.notify();
+            return;
+        }
+
+        let Some(grab_ms) = self.time_at(position) else {
+            return;
+        };
+        let origin: Vec<(ClipRef, i64)> = self
+            .state
+            .selection
+            .clip_refs()
+            .iter()
+            .filter_map(|clip_ref| {
+                self.state
+                    .timeline
+                    .clip(clip_ref.track_id, clip_ref.clip_id)
+                    .map(|clip| (*clip_ref, clip.start_ms))
+            })
+            .collect();
+        if origin.is_empty() {
+            return;
+        }
+
+        self.drag = TimelineDrag::Clips {
+            origin,
+            grab_ms,
+            changed: false,
+        };
+        cx.notify();
+    }
+
+    /// 按下片段边界：准备裁剪。
+    pub fn begin_trim_pointer(
+        &mut self,
+        track_id: Uuid,
+        clip_id: Uuid,
+        edge: TrimEdge,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let clip_ref = ClipRef::new(track_id, clip_id);
+        if !self.state.selection.contains_clip(track_id, clip_id) {
+            self.state.selection = Selection::Clips(vec![clip_ref]);
+        }
+
+        if self
+            .state
+            .timeline
+            .track(track_id)
+            .map(|track| track.locked)
+            .unwrap_or(true)
+        {
+            self.show_toast(Toast::warning("轨道已锁定", "解锁后才能裁剪片段"), cx);
+            cx.notify();
+            return;
+        }
+
+        let Some(clip) = self.state.timeline.clip(track_id, clip_id) else {
+            return;
+        };
+        let origin_start = clip.start_ms;
+        let origin_end = clip.end_ms();
+        let Some(grab_ms) = self.time_at(position) else {
+            return;
+        };
+
+        self.drag = match edge {
+            TrimEdge::Start => TimelineDrag::TrimStart {
+                clip: clip_ref,
+                origin_start,
+                grab_ms,
+                changed: false,
+            },
+            TrimEdge::End => TimelineDrag::TrimEnd {
+                clip: clip_ref,
+                origin_start,
+                origin_end,
+                grab_ms,
+                changed: false,
+            },
+        };
+        cx.notify();
+    }
+
+    /// 从媒体库按下素材：开始拖入时间线。
+    pub fn begin_library_pointer(
+        &mut self,
+        asset_id: Uuid,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let time_ms = self
+            .time_at(position)
+            .unwrap_or(self.state.timeline.playhead_ms);
+        self.drag = TimelineDrag::Library {
+            asset_id,
+            time_ms,
+            track_id: self.track_at(position),
+        };
+        cx.notify();
+    }
+
+    /// 时间线滚轮：Shift 或横向滚动时平移时间，否则上下滚动轨道区。
+    pub fn handle_timeline_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let (delta_x, delta_y) = match event.delta {
+            ScrollDelta::Pixels(point) => (f32::from(point.x), f32::from(point.y)),
+            ScrollDelta::Lines(point) => (point.x * 42.0, point.y * 42.0),
+        };
+
+        let horizontal = event.modifiers.shift || delta_x.abs() > delta_y.abs();
+        if horizontal {
+            let delta = if delta_x.abs() > 0.01 {
+                delta_x
+            } else {
+                delta_y
+            };
+            if delta.abs() > 0.01 {
+                // 滚轮向下 / 向右对应时间线向前
+                self.scroll_timeline(-delta, cx);
+            }
+        } else if delta_y.abs() > 0.01 {
+            self.scroll_timeline_vertical(-delta_y, cx);
+        }
+    }
+
+    /// 根视图滚轮：仅当指针位于时间线区域内时接管。
+    pub fn handle_root_scroll(
+        &mut self,
+        window: &Window,
+        event: &ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.timeline_ruler.get() else {
+            return;
+        };
+        let position = window.mouse_position();
+        if position.x < bounds.left() || position.x > bounds.right() {
+            return;
+        }
+        let top = bounds.top() - px(metrics::TL_TOOLBAR_H);
+        let bottom = bounds.top() + px(metrics::RULER_H + self.lanes_visible_height());
+        if position.y < top || position.y > bottom {
+            return;
+        }
+        self.handle_timeline_scroll(event, cx);
+    }
+
+    fn scroll_timeline(&mut self, delta_px: f32, cx: &mut Context<Self>) {
+        let width = self.timeline_width();
+        if width <= 0.0 {
+            return;
+        }
+        let next = self.state.timeline.scroll_px() + delta_px;
+        self.state.timeline.set_scroll_px(next, width);
+        cx.notify();
+    }
+
+    fn scroll_timeline_vertical(&mut self, delta_px: f32, cx: &mut Context<Self>) {
+        let visible = self.lanes_visible_height();
+        if visible <= 0.0 {
+            return;
+        }
+        let next = self.state.timeline.scroll_y_px + delta_px;
+        self.state.timeline.set_scroll_y(next, visible);
+        cx.notify();
+    }
+
+    /// 轨道区可视高度（不含工具条、刻度与底部信息条）。
+    fn lanes_visible_height(&self) -> f32 {
+        (metrics::TIMELINE_H - metrics::TL_TOOLBAR_H - metrics::RULER_H - 20.0).max(0.0)
+    }
+
+    /// 根视图鼠标移动：驱动播放头、片段移动、裁剪与素材拖入。
+    fn on_pointer_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if matches!(self.drag, TimelineDrag::None) {
+            return;
+        }
+        if event.pressed_button != Some(gpui::MouseButton::Left) {
+            self.finish_drag(cx);
+            return;
+        }
+
+        let Some((local_x, _)) = self.timeline_local(event.position) else {
+            return;
+        };
+        let width = self.timeline_width();
+        if width <= 0.0 {
+            return;
+        }
+
+        // 拖到视口边缘时自动横向滚动
+        if local_x < 24.0 {
+            self.scroll_timeline(-16.0, cx);
+        } else if local_x > width - 24.0 {
+            self.scroll_timeline(16.0, cx);
+        }
+
+        let clamped_x = local_x.clamp(0.0, width);
+        let pointer_ms = snap_time(self.state.timeline.view_px_to_ms(clamped_x).max(0));
+
+        let drag = self.drag.clone();
+        match drag {
+            TimelineDrag::Playhead => {
+                self.state
+                    .timeline
+                    .set_playhead_ms_visible(pointer_ms, width);
+                cx.notify();
+            }
+            TimelineDrag::Clips {
+                origin,
+                grab_ms,
+                changed,
+            } => {
+                let delta = pointer_ms - grab_ms;
+                if delta == 0 && !changed {
+                    return;
+                }
+                let any_movable = origin.iter().any(|(clip_ref, _)| {
+                    self.state
+                        .timeline
+                        .track(clip_ref.track_id)
+                        .map(|track| !track.locked)
+                        .unwrap_or(false)
+                });
+                if !any_movable {
+                    return;
+                }
+                if !changed {
+                    self.state.begin_change();
+                }
+
+                let single_target = if origin.len() == 1 {
+                    self.track_at(event.position)
+                } else {
+                    None
+                };
+
+                let mut next_origin = Vec::new();
+                for (clip_ref, origin_start) in &origin {
+                    let locked = self
+                        .state
+                        .timeline
+                        .track(clip_ref.track_id)
+                        .map(|track| track.locked)
+                        .unwrap_or(true);
+                    if locked {
+                        next_origin.push((*clip_ref, *origin_start));
+                        continue;
+                    }
+
+                    let mut target = clip_ref.track_id;
+                    if let Some(candidate) = single_target {
+                        let kind = self
+                            .state
+                            .timeline
+                            .clip(clip_ref.track_id, clip_ref.clip_id)
+                            .map(|clip| clip.kind);
+                        if let (Some(track), Some(kind)) =
+                            (self.state.timeline.track(candidate), kind)
+                        {
+                            if !track.locked && track.accepts(kind) {
+                                target = candidate;
+                            }
+                        }
+                    }
+
+                    match timeline_service::move_clip(
+                        &mut self.state,
+                        *clip_ref,
+                        target,
+                        (*origin_start + delta).max(0),
+                    ) {
+                        Ok(moved) => next_origin.push((moved, *origin_start)),
+                        Err(_) => next_origin.push((*clip_ref, *origin_start)),
+                    }
+                }
+
+                self.state.selection =
+                    Selection::Clips(next_origin.iter().map(|(clip_ref, _)| *clip_ref).collect());
+                self.drag = TimelineDrag::Clips {
+                    origin: next_origin,
+                    grab_ms,
+                    changed: true,
+                };
+                self.state.mark_dirty();
+                cx.notify();
+            }
+            TimelineDrag::TrimStart {
+                clip,
+                origin_start,
+                grab_ms,
+                changed,
+            } => {
+                let target = (origin_start + (pointer_ms - grab_ms)).max(0);
+                if target == origin_start && !changed {
+                    return;
+                }
+                if !changed {
+                    self.state.begin_change();
+                }
+                if timeline_service::trim_clip_start(&mut self.state, clip, target).is_err() {
+                    self.finish_drag(cx);
+                    return;
+                }
+                self.drag = TimelineDrag::TrimStart {
+                    clip,
+                    origin_start,
+                    grab_ms,
+                    changed: true,
+                };
+                self.state.mark_dirty();
+                cx.notify();
+            }
+            TimelineDrag::TrimEnd {
+                clip,
+                origin_start,
+                origin_end,
+                grab_ms,
+                changed,
+            } => {
+                let target = (origin_end + (pointer_ms - grab_ms)).max(0);
+                if target == origin_end && !changed {
+                    return;
+                }
+                if !changed {
+                    self.state.begin_change();
+                }
+                if timeline_service::trim_clip_end(&mut self.state, clip, target).is_err() {
+                    self.finish_drag(cx);
+                    return;
+                }
+                self.drag = TimelineDrag::TrimEnd {
+                    clip,
+                    origin_start,
+                    origin_end,
+                    grab_ms,
+                    changed: true,
+                };
+                self.state.mark_dirty();
+                cx.notify();
+            }
+            TimelineDrag::Library { asset_id, .. } => {
+                let track_id = if local_x >= 0.0 && local_x <= width {
+                    self.track_at(event.position)
+                } else {
+                    None
+                };
+                self.drag = TimelineDrag::Library {
+                    asset_id,
+                    time_ms: pointer_ms,
+                    track_id,
+                };
+                cx.notify();
+            }
+            TimelineDrag::None => {}
+        }
+    }
+
+    /// 根视图鼠标释放：结束拖拽并提交结果。
+    fn on_pointer_up(&mut self, _event: &gpui::MouseUpEvent, cx: &mut Context<Self>) {
+        if matches!(self.drag, TimelineDrag::None) {
+            return;
+        }
+        self.finish_drag(cx);
+    }
+
+    fn finish_drag(&mut self, cx: &mut Context<Self>) {
+        let drag = std::mem::take(&mut self.drag);
+        match drag {
+            TimelineDrag::Library {
+                asset_id,
+                time_ms,
+                track_id: Some(track_id),
+            } => {
+                if let Err(error) =
+                    timeline_service::validate_add_asset(&self.state, asset_id, track_id)
+                {
+                    self.show_toast(Toast::warning("无法加入时间线", error), cx);
+                    return;
+                }
+
+                self.state.begin_change();
+                match timeline_service::add_asset_clip(&mut self.state, asset_id, track_id, time_ms)
+                {
+                    Ok(clip_ref) => {
+                        self.state.selection = Selection::Clips(vec![clip_ref]);
+                        self.state.mark_dirty();
+                        let track_name = self
+                            .state
+                            .timeline
+                            .track(track_id)
+                            .map(|track| track.name.clone())
+                            .unwrap_or_default();
+                        self.show_toast(
+                            Toast::info(
+                                "素材已加入时间线",
+                                format!(
+                                    "{} · {}",
+                                    track_name,
+                                    crate::utils::timecode::format_clock(time_ms)
+                                ),
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        self.state.discard_last_change();
+                        self.show_toast(Toast::warning("加入失败", error), cx);
+                    }
+                }
+            }
+            TimelineDrag::Clips { changed, .. }
+            | TimelineDrag::TrimStart { changed, .. }
+            | TimelineDrag::TrimEnd { changed, .. } => {
+                if changed {
+                    self.state.mark_dirty();
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// 媒体库拖拽时用于渲染落点预览。
+    pub fn drag_ghost(&self) -> Option<timeline_view::DragGhost> {
+        let TimelineDrag::Library {
+            asset_id,
+            time_ms,
+            track_id,
+        } = &self.drag
+        else {
+            return None;
+        };
+        let asset = self.state.media.find(*asset_id)?;
+        Some(timeline_view::DragGhost {
+            kind: asset.kind,
+            start_ms: *time_ms,
+            duration_ms: asset.duration_ms.unwrap_or(5_000).max(100),
+            track_id: *track_id,
+        })
     }
 
     /// 切换轨道静音。
@@ -815,7 +1585,10 @@ impl Workbench {
                         let duration = this.state.playback_duration_ms();
                         let step =
                             playback::advance(this.state.timeline.playhead_ms, delta, duration);
-                        this.state.timeline.playhead_ms = step.playhead_ms;
+                        let width = this.timeline_width();
+                        this.state
+                            .timeline
+                            .set_playhead_ms_visible(step.playhead_ms, width);
                         this.state.playing = step.playing;
                         cx.notify();
                         step.playing
@@ -872,6 +1645,15 @@ impl Render for Workbench {
             .font_family(FONT_UI)
             .text_size(px(13.0))
             .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                this.on_pointer_move(event, cx);
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseUpEvent, _window, cx| {
+                    this.on_pointer_up(event, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &actions::NewProject, window, cx| {
                 this.dispatch(CommandId::NewProject, window, cx);
             }))
@@ -892,6 +1674,23 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|this, _: &actions::Redo, window, cx| {
                 this.dispatch(CommandId::Redo, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::CopyClips, window, cx| {
+                this.dispatch(CommandId::CopyClips, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::PasteClips, window, cx| {
+                this.dispatch(CommandId::PasteClips, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &actions::DuplicateClips, window, cx| {
+                    this.dispatch(CommandId::DuplicateClips, window, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &actions::SplitClip, window, cx| {
+                if this.search_focused(window, cx) {
+                    return;
+                }
+                this.dispatch(CommandId::SplitClip, window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &actions::TogglePlayback, window, cx| {
@@ -940,7 +1739,14 @@ impl Render for Workbench {
             .child(middle);
 
         if self.state.panes.timeline {
-            root = root.child(timeline_view::render(&self.state, &theme, cx));
+            let ghost = self.drag_ghost();
+            root = root.child(timeline_view::render(
+                &self.state,
+                &theme,
+                self.timeline_ruler.clone(),
+                ghost.as_ref(),
+                cx,
+            ));
         }
 
         if self.state.panes.status_bar {
@@ -973,3 +1779,8 @@ impl Render for Workbench {
 pub const MIN_WINDOW_WIDTH: f32 = 1120.0;
 /// 面板最小高度约束。
 pub const MIN_WINDOW_HEIGHT: f32 = 720.0;
+
+/// 时间吸附粒度（毫秒），避免拖拽时出现抖动的小数级位置。
+fn snap_time(ms: i64) -> i64 {
+    (ms / 10) * 10
+}

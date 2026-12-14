@@ -317,6 +317,7 @@ pub fn load_sample_project(state: &mut AppState) {
             start_ms: 0,
             duration_ms: 70_000,
             asset_id: Some(watermark),
+            source_in_ms: 0,
             missing: false,
         },
         Clip {
@@ -326,6 +327,7 @@ pub fn load_sample_project(state: &mut AppState) {
             start_ms: 31_000,
             duration_ms: 12_000,
             asset_id: Some(subtitle),
+            source_in_ms: 0,
             missing: false,
         },
     ];
@@ -338,6 +340,7 @@ pub fn load_sample_project(state: &mut AppState) {
             start_ms: 0,
             duration_ms: 12_000,
             asset_id: Some(sunset),
+            source_in_ms: 0,
             missing: false,
         },
         Clip {
@@ -347,6 +350,7 @@ pub fn load_sample_project(state: &mut AppState) {
             start_ms: 12_000,
             duration_ms: 19_000,
             asset_id: Some(aerial),
+            source_in_ms: 0,
             missing: false,
         },
         Clip {
@@ -356,6 +360,7 @@ pub fn load_sample_project(state: &mut AppState) {
             start_ms: 43_000,
             duration_ms: 27_000,
             asset_id: Some(portrait),
+            source_in_ms: 0,
             missing: false,
         },
         Clip {
@@ -365,6 +370,7 @@ pub fn load_sample_project(state: &mut AppState) {
             start_ms: 70_000,
             duration_ms: 8_000,
             asset_id: Some(outro),
+            source_in_ms: 0,
             missing: false,
         },
     ];
@@ -377,6 +383,7 @@ pub fn load_sample_project(state: &mut AppState) {
             start_ms: 0,
             duration_ms: 72_000,
             asset_id: Some(music),
+            source_in_ms: 0,
             missing: false,
         },
         Clip {
@@ -386,15 +393,16 @@ pub fn load_sample_project(state: &mut AppState) {
             start_ms: 12_000,
             duration_ms: 8_000,
             asset_id: Some(ambience),
+            source_in_ms: 0,
             missing: false,
         },
     ];
 
     state.timeline.playhead_ms = 36_400;
-    state.selection = Selection::Clip {
-        track_id: tracks[1].id,
-        clip_id: tracks[1].clips[2].id,
-    };
+    state.selection = Selection::Clips(vec![crate::core::state::ClipRef::new(
+        tracks[1].id,
+        tracks[1].clips[2].id,
+    )]);
     state.dirty = false;
     state.history.clear();
 }

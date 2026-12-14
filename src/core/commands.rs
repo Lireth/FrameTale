@@ -57,6 +57,9 @@ pub enum CommandId {
     Quit,
     Undo,
     Redo,
+    CopyClips,
+    PasteClips,
+    DuplicateClips,
     FocusSearch,
     SplitClip,
     DeleteClip,
@@ -65,7 +68,9 @@ pub enum CommandId {
     ZoomIn,
     ZoomOut,
     ZoomReset,
-    AddTrack,
+    AddVideoTrack,
+    AddAudioTrack,
+    RemoveTrack,
     ToggleSnap,
     ToggleMediaPanel,
     ToggleInspector,
@@ -113,6 +118,9 @@ impl CommandId {
             CommandId::Quit => "退出帧语",
             CommandId::Undo => "撤销",
             CommandId::Redo => "重做",
+            CommandId::CopyClips => "复制片段",
+            CommandId::PasteClips => "粘贴片段",
+            CommandId::DuplicateClips => "复制一份",
             CommandId::FocusSearch => "搜索素材",
             CommandId::SplitClip => "分割片段",
             CommandId::DeleteClip => "删除片段",
@@ -121,7 +129,9 @@ impl CommandId {
             CommandId::ZoomIn => "放大时间线",
             CommandId::ZoomOut => "缩小时间线",
             CommandId::ZoomReset => "重置缩放",
-            CommandId::AddTrack => "添加轨道…",
+            CommandId::AddVideoTrack => "添加视频轨道",
+            CommandId::AddAudioTrack => "添加音频轨道",
+            CommandId::RemoveTrack => "删除选中轨道",
             CommandId::ToggleSnap => "吸附",
             CommandId::ToggleMediaPanel => "媒体库",
             CommandId::ToggleInspector => "属性面板",
@@ -143,6 +153,9 @@ impl CommandId {
             CommandId::ExportVideo => Some("Ctrl E"),
             CommandId::Undo => Some("Ctrl Z"),
             CommandId::Redo => Some("Ctrl Shift Z"),
+            CommandId::CopyClips => Some("Ctrl C"),
+            CommandId::PasteClips => Some("Ctrl V"),
+            CommandId::DuplicateClips => Some("Ctrl D"),
             CommandId::FocusSearch => Some("Ctrl F"),
             CommandId::DeleteClip => Some("Delete"),
             CommandId::SplitClip => Some("Ctrl B"),
@@ -185,16 +198,40 @@ impl CommandId {
                 }
             }
             CommandId::SplitClip => {
-                if state.selection.clip_id().is_some() {
-                    Availability::NotImplemented("片段分割将在剪辑引擎阶段接入")
+                if crate::services::timeline_service::split_targets(state).is_empty() {
+                    Availability::Disabled("播放头下没有可分割的片段")
+                } else {
+                    Availability::Ready
+                }
+            }
+            CommandId::DeleteClip => {
+                if state.selection.has_clips() {
+                    Availability::Ready
                 } else {
                     Availability::Disabled("未选择片段")
                 }
             }
-            CommandId::DeleteClip => match state.selection.clip_id() {
-                Some(_) => Availability::Ready,
-                None => Availability::Disabled("未选择片段"),
-            },
+            CommandId::CopyClips => {
+                if state.selection.has_clips() {
+                    Availability::Ready
+                } else {
+                    Availability::Disabled("未选择片段")
+                }
+            }
+            CommandId::PasteClips => {
+                if state.clipboard.is_empty() {
+                    Availability::Disabled("剪贴板为空")
+                } else {
+                    Availability::Ready
+                }
+            }
+            CommandId::DuplicateClips => {
+                if state.selection.has_clips() {
+                    Availability::Ready
+                } else {
+                    Availability::Disabled("未选择片段")
+                }
+            }
             CommandId::ZoomIn => {
                 if state.timeline.can_zoom_in() {
                     Availability::Ready
@@ -210,8 +247,19 @@ impl CommandId {
                 }
             }
             CommandId::ZoomReset => Availability::Ready,
-            CommandId::AddTrack => Availability::NotImplemented("轨道管理将在时间线编辑阶段接入"),
-            CommandId::ToggleSnap => Availability::NotImplemented("吸附将在拖拽剪辑接入后生效"),
+            CommandId::AddVideoTrack | CommandId::AddAudioTrack => Availability::Ready,
+            CommandId::RemoveTrack => {
+                if matches!(&state.selection, crate::core::state::Selection::Track(_)) {
+                    if state.timeline.track_count() <= 1 {
+                        Availability::Disabled("至少需要保留一条轨道")
+                    } else {
+                        Availability::Ready
+                    }
+                } else {
+                    Availability::Disabled("先在轨道头选中一条轨道")
+                }
+            }
+            CommandId::ToggleSnap => Availability::NotImplemented("吸附将在后续版本接入"),
             CommandId::ToggleMediaPanel => Availability::Ready,
             CommandId::ToggleInspector => Availability::Ready,
             CommandId::ToggleTimeline => Availability::Ready,
@@ -251,10 +299,14 @@ pub fn menu_entries(menu: MenuId) -> &'static [MenuEntry] {
             Command(Undo),
             Command(Redo),
             Separator,
-            Command(FocusSearch),
+            Command(CopyClips),
+            Command(PasteClips),
+            Command(DuplicateClips),
             Separator,
             Command(SplitClip),
             Command(DeleteClip),
+            Separator,
+            Command(FocusSearch),
         ],
         MenuId::Project => &[Command(ProjectInfo), Command(ProjectSettings)],
         MenuId::Timeline => &[
@@ -262,7 +314,10 @@ pub fn menu_entries(menu: MenuId) -> &'static [MenuEntry] {
             Command(ZoomOut),
             Command(ZoomReset),
             Separator,
-            Command(AddTrack),
+            Command(AddVideoTrack),
+            Command(AddAudioTrack),
+            Command(RemoveTrack),
+            Separator,
             Command(ToggleSnap),
         ],
         MenuId::View => &[
@@ -287,6 +342,9 @@ pub fn shortcuts() -> Vec<CommandId> {
         ExportVideo,
         Undo,
         Redo,
+        CopyClips,
+        PasteClips,
+        DuplicateClips,
         FocusSearch,
         SplitClip,
         DeleteClip,

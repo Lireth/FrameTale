@@ -82,6 +82,9 @@ fn migrate(mut value: Value) -> Result<Value, String> {
     if version < 2 {
         migrate_v1_to_v2(&mut value);
     }
+    if version < 3 {
+        migrate_v2_to_v3(&mut value);
+    }
 
     if let Some(map) = value.as_object_mut() {
         map.insert(
@@ -112,6 +115,28 @@ fn migrate_v1_to_v2(value: &mut Value) {
         };
         map.entry("missing").or_insert(Value::Bool(false));
         map.entry("source_modified_ms").or_insert(Value::from(0));
+    }
+}
+
+/// v2 → v3：片段增加源素材入点，旧项目默认从 0 开始。
+fn migrate_v2_to_v3(value: &mut Value) {
+    let Some(tracks) = value
+        .get_mut("timeline")
+        .and_then(|timeline| timeline.get_mut("tracks"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+
+    for track in tracks {
+        let Some(clips) = track.get_mut("clips").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for clip in clips {
+            if let Some(map) = clip.as_object_mut() {
+                map.entry("source_in_ms").or_insert(Value::from(0));
+            }
+        }
     }
 }
 
@@ -227,6 +252,7 @@ mod tests {
             kind: MediaKind::Video,
             start_ms: 1_000,
             duration_ms: 5_000,
+            source_in_ms: 1_500,
             asset_id: Some(asset_id),
             missing: false,
         });
@@ -243,6 +269,8 @@ mod tests {
         assert_eq!(loaded.media.assets[0].id, asset_id);
         assert_eq!(loaded.media.assets[0].source_modified_ms, 1_700_000_000_000);
         assert_eq!(loaded.timeline.tracks[1].clips.len(), 1);
+        assert_eq!(loaded.timeline.tracks[1].clips[0].source_in_ms, 1_500);
+        assert_eq!(loaded.timeline.tracks[1].clips[0].start_ms, 1_000);
         assert_eq!(loaded.timeline.playhead_ms, 2_500);
 
         // 项目文件只记录路径，不内嵌媒体数据
@@ -318,6 +346,56 @@ mod tests {
         assert_eq!(loaded.media.assets.len(), 1);
         assert!(!loaded.media.assets[0].missing);
         assert_eq!(loaded.media.assets[0].source_modified_ms, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_two_clips_gain_source_in_point() {
+        let dir = temp_dir("migrate-v2");
+        let path = dir.join("第二版.frametale");
+
+        let legacy = r#"{
+            "schema_version": 2,
+            "project": {
+                "id": "7c2f4d8a-1b2c-4d5e-8f90-0a1b2c3d4e5f",
+                "name": "第二版项目",
+                "settings": {"width":1920,"height":1080,"fps":30.0,"sample_rate":48000,"channels":2},
+                "created_at_ms": 1,
+                "modified_at_ms": 2
+            },
+            "media": {"assets": []},
+            "timeline": {
+                "tracks": [{
+                    "id": "22222222-2222-4222-8222-222222222222",
+                    "kind": "Video",
+                    "name": "V1 主视频",
+                    "clips": [{
+                        "id": "33333333-3333-4333-8333-333333333333",
+                        "name": "旧片段.mp4",
+                        "kind": "Video",
+                        "start_ms": 2000,
+                        "duration_ms": 4000,
+                        "asset_id": null,
+                        "missing": false
+                    }],
+                    "muted": false,
+                    "locked": false,
+                    "hidden": false
+                }],
+                "playhead_ms": 0,
+                "pixels_per_second": 16.0
+            }
+        }"#;
+        fs::write(&path, legacy).unwrap();
+
+        let loaded = load_document(&path).expect("第二版项目应当可读取");
+        assert_eq!(loaded.schema_version, PROJECT_SCHEMA_VERSION);
+        assert_eq!(loaded.timeline.tracks.len(), 1);
+        let clip = &loaded.timeline.tracks[0].clips[0];
+        assert_eq!(clip.source_in_ms, 0);
+        assert_eq!(clip.start_ms, 2_000);
+        assert_eq!(clip.end_ms(), 6_000);
 
         let _ = fs::remove_dir_all(&dir);
     }

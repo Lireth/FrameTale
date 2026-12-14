@@ -1,38 +1,57 @@
-//! 时间线面板：工具条、轨道头、刻度、片段、播放头、缩放。
+//! 时间线面板：工具条、轨道头、刻度、片段、播放头、缩放与横向滚动。
+//!
+//! 交互（拖动播放头、移动 / 裁剪片段、素材拖入）由 `Workbench` 的根视图统一处理，
+//! 这里只负责把指针事件转成带坐标的调用，并把模型真实状态渲染出来。
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, fill, point, px, size, Bounds, Div, InteractiveElement, Pixels, Stateful, Window,
+    canvas, div, fill, point, px, size, Bounds, CursorStyle, Div, InteractiveElement, Pixels,
+    Stateful, Window,
 };
+use uuid::Uuid;
 
 use crate::core::commands::CommandId;
 use crate::core::icons::{icon, Icon};
 use crate::core::state::{AppState, Selection};
 use crate::core::theme::{metrics, radius, Theme, FONT_MONO};
 use crate::media::model::MediaKind;
-use crate::timeline::model::{Clip, Timeline, Track, TrackKind, MAX_PPS, MIN_PPS};
+use crate::timeline::model::{Clip, Track, TrackKind, MAX_PPS, MIN_PPS};
 use crate::ui::widgets::button::icon_button;
 use crate::ui::widgets::element_id;
 use crate::ui::widgets::slider::slider;
-use crate::ui::workbench::Workbench;
+use crate::ui::workbench::{TrimEdge, Workbench};
+use crate::utils::timecode::format_clock;
 
 /// 时间线底部信息条高度。
 const FOOTER_H: f32 = 20.0;
 
-/// 渲染时间线。
-pub fn render(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
-    let timeline = &state.timeline;
+/// 从媒体库拖入素材时的落点预览。
+#[derive(Clone, Copy, Debug)]
+pub struct DragGhost {
+    pub kind: MediaKind,
+    pub start_ms: i64,
+    pub duration_ms: i64,
+    pub track_id: Option<Uuid>,
+}
 
+/// 渲染时间线。
+pub fn render(
+    state: &AppState,
+    theme: &Theme,
+    ruler_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    ghost: Option<&DragGhost>,
+    cx: &mut gpui::Context<Workbench>,
+) -> Div {
     let body = div()
         .flex()
         .flex_1()
         .min_h_0()
         .w_full()
         .child(track_headers(state, theme, cx))
-        .child(lanes(state, theme, cx));
+        .child(lanes(state, theme, ruler_bounds, ghost, cx));
 
     div()
         .flex()
@@ -45,7 +64,7 @@ pub fn render(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>
         .border_color(theme.border)
         .child(toolbar(state, theme, cx))
         .child(body)
-        .child(footer(timeline, theme))
+        .child(footer(state, ghost, theme))
 }
 
 fn toolbar(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
@@ -65,11 +84,6 @@ fn toolbar(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -
         },
     );
 
-    let snap = CommandId::ToggleSnap.availability(state);
-    let add_track = CommandId::AddTrack.availability(state);
-    let divide = CommandId::SplitClip.availability(state);
-    let delete = CommandId::DeleteClip.availability(state);
-
     div()
         .h(px(metrics::TL_TOOLBAR_H))
         .w_full()
@@ -87,27 +101,42 @@ fn toolbar(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -
                 .items_center()
                 .gap(px(4.0))
                 .child(tool_chip(theme, Icon::Select, "选择", true, true))
-                .child(tool_chip(
+                .child(action_chip(
+                    state,
                     theme,
+                    "tl-split",
                     Icon::Split,
                     "分割",
-                    false,
-                    divide.is_ready(),
+                    CommandId::SplitClip,
+                    cx,
                 ))
-                .child(tool_chip(
+                .child(action_chip(
+                    state,
                     theme,
+                    "tl-delete",
                     Icon::Trash,
                     "删除",
-                    false,
-                    delete.is_ready(),
+                    CommandId::DeleteClip,
+                    cx,
                 ))
                 .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(theme.border))
-                .child(tool_chip(
+                .child(action_chip(
+                    state,
                     theme,
-                    Icon::Magnet,
-                    "吸附",
-                    false,
-                    snap.is_ready(),
+                    "tl-add-video",
+                    Icon::Plus,
+                    "视频轨",
+                    CommandId::AddVideoTrack,
+                    cx,
+                ))
+                .child(action_chip(
+                    state,
+                    theme,
+                    "tl-add-audio",
+                    Icon::Plus,
+                    "音频轨",
+                    CommandId::AddAudioTrack,
+                    cx,
                 )),
         )
         .child(
@@ -138,15 +167,7 @@ fn toolbar(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -
                         .text_size(px(12.0))
                         .text_color(theme.text_secondary)
                         .child(format!("{:.0}%", timeline.zoom_percent())),
-                )
-                .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(theme.border))
-                .child(tool_chip(
-                    theme,
-                    Icon::Plus,
-                    "添加轨道",
-                    false,
-                    add_track.is_ready(),
-                )),
+                ),
         )
 }
 
@@ -167,6 +188,56 @@ fn zoom_button(
     } else {
         element
     }
+}
+
+/// 可点击的工具条按钮。
+fn action_chip(
+    state: &AppState,
+    theme: &Theme,
+    id: &'static str,
+    kind: Icon,
+    label: &str,
+    command: CommandId,
+    cx: &mut gpui::Context<Workbench>,
+) -> Stateful<Div> {
+    let enabled = command.availability(state).is_ready();
+    let foreground = if enabled {
+        theme.text_secondary
+    } else {
+        theme.text_disabled
+    };
+    let icon_color = if enabled {
+        theme.text_secondary
+    } else {
+        theme.text_disabled
+    };
+    let hover_bg = theme.bg_hover;
+
+    let mut element = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(radius::CONTROL))
+        .bg(theme.bg_panel)
+        .border_1()
+        .border_color(theme.bg_panel)
+        .text_size(px(12.0))
+        .text_color(foreground)
+        .child(icon(kind, 16.0, icon_color))
+        .child(label.to_string());
+
+    if enabled {
+        element = element
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.dispatch(command, window, cx);
+            }));
+    }
+    element
 }
 
 fn tool_chip(theme: &Theme, kind: Icon, label: &str, active: bool, enabled: bool) -> Div {
@@ -205,7 +276,15 @@ fn tool_chip(theme: &Theme, kind: Icon, label: &str, active: bool, enabled: bool
         .child(label.to_string())
 }
 
-fn footer(timeline: &Timeline, theme: &Theme) -> Div {
+fn footer(state: &AppState, ghost: Option<&DragGhost>, theme: &Theme) -> Div {
+    let timeline = &state.timeline;
+    let clip_count: usize = timeline.tracks.iter().map(|track| track.clips.len()).sum();
+    let scroll_hint = if ghost.is_some() {
+        "松开鼠标即可添加到目标轨道"
+    } else {
+        "Shift+滚轮横向滚动 · 滚轮上下滚动轨道 · 拖动播放头定位"
+    };
+
     div()
         .h(px(FOOTER_H))
         .w_full()
@@ -220,18 +299,17 @@ fn footer(timeline: &Timeline, theme: &Theme) -> Div {
         .text_size(px(10.0))
         .text_color(theme.text_disabled)
         .child(format!(
-            "{} 条轨道 · {:.0} px/s",
+            "{} 条轨道 · {} 个片段 · 滚动 {}",
             timeline.track_count(),
-            timeline.pixels_per_second
+            clip_count,
+            format_clock(timeline.scroll_ms)
         ))
-        .child(format!(
-            "内容时长 {}",
-            crate::utils::timecode::format_clock(timeline.content_duration_ms())
-        ))
+        .child(scroll_hint)
 }
 
 fn track_headers(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
-    let mut column = div()
+    let scroll_y = state.timeline.scroll_y_px;
+    let column = div()
         .w(px(metrics::TRACK_HEAD_W))
         .h_full()
         .flex_shrink_0()
@@ -255,12 +333,28 @@ fn track_headers(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workben
                 .child("轨道"),
         );
 
+    let mut headers = div()
+        .absolute()
+        .top(px(-scroll_y))
+        .left(px(0.0))
+        .right(px(0.0))
+        .flex()
+        .flex_col();
+
     for track in &state.timeline.tracks {
-        let selected = matches!(state.selection, Selection::Track(id) if id == track.id);
-        column = column.child(track_head(track, selected, theme, cx));
+        let selected = matches!(&state.selection, Selection::Track(id) if *id == track.id);
+        headers = headers.child(track_head(track, selected, theme, cx));
     }
 
-    column
+    column.child(
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(headers),
+    )
 }
 
 fn track_head(
@@ -368,12 +462,12 @@ fn track_head(
 
 fn toggle_button(
     id_prefix: &'static str,
-    track_id: uuid::Uuid,
+    track_id: Uuid,
     theme: &Theme,
     kind: Icon,
     active: bool,
     cx: &mut gpui::Context<Workbench>,
-    handler: fn(&mut Workbench, uuid::Uuid, &mut gpui::Context<Workbench>),
+    handler: fn(&mut Workbench, Uuid, &mut gpui::Context<Workbench>),
 ) -> Stateful<Div> {
     let color = if active {
         theme.accent
@@ -399,22 +493,27 @@ fn toggle_button(
         }))
 }
 
-fn lanes(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
+fn lanes(
+    state: &AppState,
+    theme: &Theme,
+    ruler_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    ghost: Option<&DragGhost>,
+    cx: &mut gpui::Context<Workbench>,
+) -> Div {
     let timeline = &state.timeline;
     let pps = timeline.pixels_per_second;
     let duration = timeline.ruler_duration_ms();
+    let scroll_px = timeline.scroll_px();
 
-    let bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
-
-    let ruler_cell = bounds_cell.clone();
+    let bounds_cell = ruler_bounds.clone();
     let ruler_theme = theme.clone();
     let ruler = canvas(
         move |bounds, _window, _cx| {
-            ruler_cell.set(Some(bounds));
+            bounds_cell.set(Some(bounds));
             bounds
         },
         move |bounds, _state, window, _cx| {
-            paint_ruler(&ruler_theme, bounds, pps, duration, window);
+            paint_ruler(&ruler_theme, bounds, pps, duration, scroll_px, window);
         },
     )
     .h(px(metrics::RULER_H))
@@ -422,41 +521,40 @@ fn lanes(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> 
     .border_b_1()
     .border_color(theme.border);
 
-    let ruler_click_cell = bounds_cell.clone();
     let ruler_click = div()
         .id("timeline-ruler")
         .absolute()
         .inset_0()
-        .cursor_pointer()
+        .cursor(CursorStyle::PointingHand)
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                if let Some(bounds) = ruler_click_cell.get() {
-                    let offset = f32::from(event.position.x - bounds.left());
-                    this.set_playhead_px(offset, cx);
-                }
+                cx.stop_propagation();
+                this.begin_playhead_pointer(event.position, cx);
             }),
         );
 
-    // 刻度文字
-    let (major_step, _minor_step) = tick_steps(pps);
-    let mut ruler_labels = div().absolute().inset_0();
+    // 刻度文字（随滚动偏移移动）
+    let (major_step, _) = tick_steps(pps);
+    let mut ruler_labels = div().absolute().inset_0().overflow_hidden();
     let mut second = 0;
-    while (second as f32) * pps <= 4000.0 {
-        let x = second as f32 * pps;
-        if x > 4000.0 {
+    while (second as f32) * pps - scroll_px <= 3000.0 {
+        let x = second as f32 * pps - scroll_px;
+        if x > 3000.0 {
             break;
         }
-        ruler_labels = ruler_labels.child(
-            div()
-                .absolute()
-                .left(px(x + 4.0))
-                .top(px(2.0))
-                .font_family(FONT_MONO)
-                .text_size(px(10.0))
-                .text_color(theme.text_secondary)
-                .child(crate::utils::timecode::format_ruler_label(second * 1000)),
-        );
+        if x >= 0.0 {
+            ruler_labels = ruler_labels.child(
+                div()
+                    .absolute()
+                    .left(px(x + 4.0))
+                    .top(px(2.0))
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(theme.text_secondary)
+                    .child(crate::utils::timecode::format_ruler_label(second * 1000)),
+            );
+        }
         second += major_step;
     }
 
@@ -467,16 +565,33 @@ fn lanes(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> 
         .flex_shrink_0()
         .bg(theme.bg_primary)
         .overflow_hidden()
+        .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+            this.handle_root_scroll(window, event, cx);
+        }))
         .child(ruler)
         .child(ruler_labels)
         .child(ruler_click);
 
-    let mut lane_stack = div().flex().flex_col().w_full();
+    let mut lane_stack = div()
+        .absolute()
+        .top(px(-timeline.scroll_y_px))
+        .left(px(0.0))
+        .right(px(0.0))
+        .flex()
+        .flex_col();
     for track in &state.timeline.tracks {
-        lane_stack = lane_stack.child(lane(track, state, theme, cx));
+        lane_stack = lane_stack.child(lane(track, state, ghost, theme, cx));
     }
 
-    let playhead = playhead(state, theme);
+    let lanes_viewport = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .child(lane_stack);
+
+    let playhead = playhead(state, theme, cx);
 
     div()
         .flex()
@@ -488,7 +603,7 @@ fn lanes(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> 
         .relative()
         .overflow_hidden()
         .child(ruler_container)
-        .child(lane_stack)
+        .child(lanes_viewport)
         .child(playhead)
 }
 
@@ -509,6 +624,7 @@ fn paint_ruler(
     bounds: Bounds<Pixels>,
     pps: f32,
     duration: i64,
+    scroll_px: f32,
     window: &mut Window,
 ) {
     let (major_step, minor_step) = tick_steps(pps);
@@ -517,22 +633,24 @@ fn paint_ruler(
 
     let mut second = 0;
     loop {
-        let x = second as f32 * pps;
+        let x = second as f32 * pps - scroll_px;
         if x > width || (second * 1000) > duration {
             break;
         }
-        let is_major = second % major_step == 0;
-        let tick_height = if is_major { 10.0 } else { 5.0 };
-        let color = if is_major {
-            theme.border_strong
-        } else {
-            theme.border
-        };
-        let line = Bounds::new(
-            point(bounds.left() + px(x), bottom - px(tick_height)),
-            size(px(1.0), px(tick_height)),
-        );
-        window.paint_quad(fill(line, color));
+        if x >= 0.0 {
+            let is_major = second % major_step == 0;
+            let tick_height = if is_major { 10.0 } else { 5.0 };
+            let color = if is_major {
+                theme.border_strong
+            } else {
+                theme.border
+            };
+            let line = Bounds::new(
+                point(bounds.left() + px(x), bottom - px(tick_height)),
+                size(px(1.0), px(tick_height)),
+            );
+            window.paint_quad(fill(line, color));
+        }
         second += minor_step;
     }
 }
@@ -540,14 +658,16 @@ fn paint_ruler(
 fn lane(
     track: &Track,
     state: &AppState,
+    ghost: Option<&DragGhost>,
     theme: &Theme,
     cx: &mut gpui::Context<Workbench>,
 ) -> Stateful<Div> {
     let height = track.kind.height();
     let dimmed = track.hidden;
+    let track_id = track.id;
 
     let mut container = div()
-        .id(element_id("lane", track.id))
+        .id(element_id("lane", track_id))
         .relative()
         .h(px(height))
         .w_full()
@@ -565,10 +685,43 @@ fn lane(
             cx.listener(|this, _event, _window, cx| {
                 this.clear_selection(cx);
             }),
-        );
+        )
+        .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+            this.handle_root_scroll(window, event, cx);
+        }));
 
     if dimmed {
         container = container.opacity(0.45);
+    }
+
+    // 拖入素材的落点预览
+    if let Some(ghost) = ghost {
+        if ghost.track_id == Some(track_id) && track.accepts(ghost.kind) {
+            let left = state.timeline.ms_to_view_px(ghost.start_ms);
+            let width = state.timeline.ms_to_px(ghost.duration_ms).max(2.0);
+            container = container.child(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(5.0))
+                    .w(px(width))
+                    .h(px(height - 10.0))
+                    .rounded(px(radius::CLIP))
+                    .bg(theme.accent_dim)
+                    .border_2()
+                    .border_dashed()
+                    .border_color(theme.accent)
+                    .opacity(0.9)
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .pt(px(4.0))
+                            .text_size(px(10.0))
+                            .text_color(theme.accent_dim_text)
+                            .child(format_clock(ghost.start_ms)),
+                    ),
+            );
+        }
     }
 
     for clip in &track.clips {
@@ -586,9 +739,10 @@ fn clip_element(
     cx: &mut gpui::Context<Workbench>,
 ) -> Stateful<Div> {
     let timeline = &state.timeline;
-    let left = timeline.ms_to_px(clip.start_ms);
-    let width = timeline.ms_to_px(clip.duration_ms).max(6.0);
-    let selected = matches!(state.selection, Selection::Clip { clip_id, .. } if clip_id == clip.id);
+    let left = timeline.ms_to_view_px(clip.start_ms);
+    // 宽度严格等于时间长度，不做最小宽度补偿
+    let width = timeline.ms_to_px(clip.duration_ms).max(1.0);
+    let selected = state.selection.contains_clip(track.id, clip.id);
 
     let (background, edge, bar) = if clip.missing {
         (theme.bg_panel_2, theme.warning, theme.warning)
@@ -622,6 +776,7 @@ fn clip_element(
     let clip_id = clip.id;
     let clip_name = clip.name.clone();
     let track_id = track.id;
+    let locked = track.locked;
 
     let mut element = div()
         .id(element_id("clip", clip_id))
@@ -635,9 +790,20 @@ fn clip_element(
         .border_1()
         .border_color(edge)
         .overflow_hidden()
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            this.select_clip(track_id, clip_id, cx);
+        .cursor(if locked {
+            CursorStyle::Arrow
+        } else {
+            CursorStyle::PointingHand
+        })
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.begin_clip_pointer(track_id, clip_id, event.position, event.modifiers, cx);
+            }),
+        )
+        .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+            this.handle_root_scroll(window, event, cx);
         }))
         .child(
             div()
@@ -652,8 +818,8 @@ fn clip_element(
             div()
                 .absolute()
                 .top(px(8.0))
-                .left(px(if selected { 10.0 } else { 8.0 }))
-                .right(px(8.0))
+                .left(px(8.0))
+                .right(px(6.0))
                 .truncate()
                 .text_size(px(11.0))
                 .text_color(if selected {
@@ -665,6 +831,24 @@ fn clip_element(
                 })
                 .child(clip_name),
         );
+
+    // 选中时显示时间范围
+    if selected && width > 70.0 {
+        element = element.child(
+            div()
+                .absolute()
+                .bottom(px(4.0))
+                .left(px(8.0))
+                .font_family(FONT_MONO)
+                .text_size(px(9.0))
+                .text_color(theme.text_secondary)
+                .child(format!(
+                    "{} → {}",
+                    format_clock(clip.start_ms),
+                    format_clock(clip.end_ms())
+                )),
+        );
+    }
 
     if clip.kind == MediaKind::Audio && !clip.missing {
         element = element.child(audio_stripes(theme));
@@ -684,8 +868,9 @@ fn clip_element(
                     .left(px(0.0))
                     .top(px(0.0))
                     .bottom(px(0.0))
-                    .w(px(6.0))
-                    .bg(theme.accent),
+                    .w(px(5.0))
+                    .bg(theme.accent)
+                    .opacity(0.9),
             )
             .child(
                 div()
@@ -693,12 +878,51 @@ fn clip_element(
                     .right(px(0.0))
                     .top(px(0.0))
                     .bottom(px(0.0))
-                    .w(px(6.0))
-                    .bg(theme.accent),
+                    .w(px(5.0))
+                    .bg(theme.accent)
+                    .opacity(0.9),
             );
+
+        // 左右裁剪热区：只在选中且轨道未锁定时出现
+        if !locked {
+            element = element
+                .child(trim_handle(track_id, clip_id, TrimEdge::Start, theme, cx))
+                .child(trim_handle(track_id, clip_id, TrimEdge::End, theme, cx));
+        }
     }
 
     element
+}
+
+/// 裁剪热区：位于片段左右边缘 8px 内。
+fn trim_handle(
+    track_id: Uuid,
+    clip_id: Uuid,
+    edge: TrimEdge,
+    theme: &Theme,
+    cx: &mut gpui::Context<Workbench>,
+) -> Div {
+    let accent = theme.accent;
+    let mut handle = div()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(0.0))
+        .w(px(9.0))
+        .cursor(CursorStyle::ResizeLeftRight)
+        .hover(move |style| style.bg(accent).opacity(0.35))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.begin_trim_pointer(track_id, clip_id, edge, event.position, cx);
+            }),
+        );
+
+    handle = match edge {
+        TrimEdge::Start => handle.left(px(0.0)),
+        TrimEdge::End => handle.right(px(0.0)),
+    };
+    handle
 }
 
 /// 视频片段的胶片分隔线（纯装饰，不代表真实帧内容）。
@@ -745,9 +969,9 @@ fn audio_stripes(theme: &Theme) -> Div {
         )
 }
 
-fn playhead(state: &AppState, theme: &Theme) -> Div {
+fn playhead(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
     let timeline = &state.timeline;
-    let x = timeline.ms_to_px(timeline.playhead_ms);
+    let x = timeline.ms_to_view_px(timeline.playhead_ms);
     let height = metrics::RULER_H
         + timeline
             .tracks
@@ -770,9 +994,22 @@ fn playhead(state: &AppState, theme: &Theme) -> Div {
                 .bottom(px(0.0))
                 .bg(theme.accent),
         )
-        .child(div().absolute().left(px(1.0)).top(px(0.0)).child(icon(
-            Icon::Playhead,
-            12.0,
-            theme.accent,
-        )))
+        .child(
+            div()
+                .id("playhead-handle")
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(14.0))
+                .h(px(metrics::RULER_H))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.begin_playhead_pointer(event.position, cx);
+                    }),
+                )
+                .child(icon(Icon::Playhead, 12.0, theme.accent)),
+        )
 }

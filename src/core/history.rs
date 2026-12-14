@@ -42,6 +42,14 @@ impl History {
         self.redo_stack.clear();
     }
 
+    /// 丢弃最近一次记录。
+    ///
+    /// 用于「已经记录快照、但操作在真正修改前失败」的场景，
+    /// 避免撤销栈里出现一次没有实际变化的空步骤。
+    pub fn discard_last(&mut self) {
+        self.undo_stack.pop();
+    }
+
     /// 撤销，返回应当恢复的快照。
     pub fn undo(&mut self, current: Snapshot) -> Option<Snapshot> {
         let previous = self.undo_stack.pop()?;

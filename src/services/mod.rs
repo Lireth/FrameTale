@@ -5,6 +5,7 @@
 
 pub mod media_service;
 pub mod project_service;
+pub mod timeline_service;
 
 use std::sync::OnceLock;
 
