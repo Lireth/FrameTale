@@ -25,7 +25,8 @@ app.rs           主题注入、快捷键注册、窗口创建
 ├─ project       项目模型 + 版本化 JSON 持久化 + 最近打开列表
 ├─ media         素材模型 + 媒体库面板
 ├─ timeline      轨道 / 片段模型 + 时间线渲染
-├─ engine        FFprobe 探测、FFmpeg 缩略图、探测缓存、播放推进（纯函数）、视频预览解码
+├─ engine        FFprobe 探测、FFmpeg 缩略图、探测缓存、播放推进、视频预览解码、
+│                时间线渲染计划（预览 / 导出共用）、导出管线与结果校验
 ├─ services      项目与媒体的业务流程（后台线程执行）
 ├─ ui            工作台与各面板视图
 └─ utils         时间码、格式化、路径、时钟
@@ -131,7 +132,7 @@ ffmpeg 查找顺序相同，环境变量为 `FRAMETALE_FFMPEG`。
 ## 8. 项目格式与保存
 
 - 统一扩展名 `.frametale`，文档顶层包含 `schema_version`、`project`、`media`、`timeline`；
-- `schema_version` 当前为 3，`persistence::migrate` 负责把旧版本升级到当前版本（v1 → v2 补齐素材文件状态字段，v2 → v3 补齐片段源入点），未来新增版本只需追加一个分支；
+- `schema_version` 当前为 4，`persistence::migrate` 负责把旧版本升级到当前版本（v1 → v2 补齐素材文件状态字段，v2 → v3 补齐片段源入点，v3 → v4 补齐音量与音频开关），未来新增版本只需追加一个分支；
 - 保存流程：同目录临时文件 → `sync_all` → 尽力备份 `.bak` → 原子 `rename` 替换，失败时清理临时文件并如实返回错误；
 - 项目 JSON 只记录素材路径与元数据，不内嵌媒体二进制；`Project::path` 为运行期字段，不写入文件；
 - 最近打开列表保存在 `%APPDATA%\FrameTale\recent-projects.json`，最多 10 条，文件缺失的条目在界面中标注；
@@ -142,11 +143,15 @@ ffmpeg 查找顺序相同，环境变量为 `FRAMETALE_FFMPEG`。
 数据模型（`timeline/model.rs`）：
 
 - 时间基准统一为整数毫秒，缩放仅影响渲染换算；
-- `Clip` 同时记录时间线位置 `start_ms`、持续时长 `duration_ms` 与源素材入点 `source_in_ms`，源出点 = 入点 + 时长；
+- `Clip` 同时记录时间线位置 `start_ms`、持续时长 `duration_ms`、源素材入点 `source_in_ms`、音量 `volume` 与音频开关 `audio_enabled`；
 - `Track` 状态包含 `muted / locked / hidden`，数组顺序即界面自上而下的轨道顺序；
 - `scroll_ms`、`scroll_y_px`、`pixels_per_second` 为视图状态，其中滚动偏移不写入项目文件。
 
-编辑逻辑集中在 `services/timeline_service.rs`：加入素材、移动（可跨兼容轨道）、裁剪入点 / 出点、分割、删除、复制粘贴、复制一份、新增 / 删除轨道。所有修改只作用于数据模型，历史快照由调用方在操作前通过 `begin_change()` 记录，失败时 `discard_last_change()` 丢弃空步骤。
+编辑逻辑集中在 `services/timeline_service.rs`：加入素材、移动（可跨兼容轨道）、裁剪入点 / 出点、分割、删除、复制粘贴、复制一份、新增 / 删除轨道、按顺序首尾相接、音量设置、音视频分离。所有修改只作用于数据模型，历史快照由调用方在操作前通过 `begin_change()` 记录，失败时 `discard_last_change()` 丢弃空步骤。
+
+- **首尾相接**：把选中片段按当前开始时间排序后连续摆放，保留入点与时长，只消除空隙；
+- **音视频分离**：原视频片段保留画面并关闭内嵌音频，在音频轨道生成一个引用同一素材、同一入点与时长的音频片段；
+- **音量**：0 为静音、1 为原始音量、上限 +6 dB，导出时逐片段应用。
 
 交互（`timeline/view.rs` + `Workbench`）：
 
@@ -189,13 +194,59 @@ ffmpeg 查找顺序相同，环境变量为 `FRAMETALE_FFMPEG`。
 
 预览错误按真实原因展示：素材缺失、音频片段、播放头无画面、解码失败、解码超时，各有独立文案，不会用占位图伪装成画面。
 
-## 11. 图标
+## 11. 导出管线
+
+### 11.1 渲染计划（预览与导出共用）
+
+`engine/render_plan.rs` 把项目数据解释为可执行的媒体任务，是「同一套时间线语义」的唯一实现：
+
+- 画面层：轨道数组自上而下，导出按逆序叠加（底层先画），因此 V2 叠加在 V1 主视频之上；
+- 声音：所有未静音轨道参与混音；视频片段默认携带音频，`audio_enabled=false`（音视频分离后）不再重复混音；
+- 时间：`start_ms` 为时间线位置，`duration_ms` 为占用时长，源区间为 `[source_in_ms, source_in_ms + duration_ms)`；
+- `source_time_at()` 同时服务预览取帧与导出裁剪，避免两套换算；
+- 缺失素材、占位素材、无画面内容等会直接返回错误，不会静默跳过片段。
+
+### 11.2 滤镜图
+
+`engine/export/filter.rs` 生成纯数据（输入列表 + `-filter_complex`），不启动进程：
+
+1. 每个画面片段一个输入：`-ss 入点 -t 时长 -i 文件`；图片使用 `-loop 1 -framerate fps -t 时长`；
+2. 统一帧率与画布：`fps` → `scale=W:H:force_original_aspect_ratio=decrease:force_divisible_by=2` → `pad` 补边 → `setsar=1` → `format=yuv420p`；
+3. 用 `setpts=PTS+start/TB` 把片段平移到时间线位置，再以 `overlay=...:enable='between(t,start,end)'` 叠加；
+4. 音频统一 `aresample` / `aformat` / `volume` / `adelay`，最后 `amix=normalize=0` 求和、`alimiter` 限幅、`apad` + `atrim` 对齐总时长；
+5. 输出 `-t 总时长`，确保音视频长度一致。
+
+### 11.3 编码器与回退
+
+`engine/export/hardware.rs` 对 NVENC / AMF / QSV / libx264 各做一次**真实 6 帧编码**，产物为空或进程失败即视为不可用，结果按 ffmpeg 路径缓存。
+
+优先级：NVENC → AMF → QSV → libx264。仅当硬件编码器**在产生任何进度之前失败**时才判定为初始化失败并回退软件编码；中途失败（显存耗尽、设备丢失）如实报错，不掩盖问题。
+
+### 11.4 任务与清理
+
+`engine/export/job.rs`：
+
+- 独立线程执行编码，stdout 读取线程解析 `-progress pipe:1`（`out_time_us` → `out_time` → `out_time_ms`），stderr 保留末尾若干行用于报错；
+- 先写 `<名称>.partial.mp4`，成功后才替换目标文件；失败 / 取消会删除临时文件，已有输出文件不受影响；
+- 目标已存在时必须经 UI 二次确认；输出路径与素材路径相同会被拒绝；
+- 取消通过原子标志通知任务线程终止 ffmpeg，`Drop` 时再次确保进程不会成为孤儿；
+- 进度事件包含阶段、已处理时长、帧数、fps、速度、编码器与提示。
+
+### 11.5 结果校验
+
+`engine/export/verify.rs` 用 ffprobe 比对渲染计划：文件存在且非空、视频流为 H.264、音频流为 AAC（时间线有音频时）、采样率 / 声道、分辨率、帧率（±0.02）、时长（约 2 帧容差）。任一项失败都会逐项展示，不会被「文件已生成」掩盖。未检测到 ffprobe 时标记为「未校验」，不会伪装成通过。
+
+### 11.6 UI 状态
+
+`core/state.rs::ExportState` 持有参数、输出路径、编码器检测结果、进度、任务句柄与报告；`ui/overlays.rs` 的导出面板按任务阶段切换「参数设置 / 进度与校验结果」，状态栏在导出期间同步显示进度。关闭面板不会中断任务。
+
+## 12. 图标
 
 图标为 16×16 单色 SVG，存放于 `assets/icons/`，通过 `include_bytes!` 内嵌，运行时：
 `svg().data(Icon::X.bytes()).text_color(color)`，由 GPUI 用给定颜色着色。
 新增图标：放入 `assets/icons/`，在 `core/icons.rs` 的 `Icon` 枚举与 `bytes()` 中各加一行。
 
-## 12. 开发命令
+## 13. 开发命令
 
 ```powershell
 cargo check --all-targets     # 类型检查
@@ -209,7 +260,7 @@ cargo clippy --all-targets    # 静态检查（可选）
 cargo fmt                     # 格式化
 ```
 
-单元测试覆盖：时间码格式化、时长与文件大小格式化、时间戳换算、撤销栈、时间线缩放与播放头夹取、媒体筛选、路径归一化、ffprobe JSON 解析（含图片判定）、探测缓存命中规则、缩略图缓存键、导入去重与失败处理、项目保存 / 加载与版本迁移、最近项目列表、播放推进，以及预览解码的帧换算、逐帧步进、预览尺寸、缓存淘汰、硬件加速列表解析与像素格式判定、ffmpeg 参数拼装。
+单元测试覆盖：时间码格式化、时长与文件大小格式化、时间戳换算、撤销栈、时间线缩放与播放头夹取、媒体筛选、路径归一化、ffprobe JSON 解析（含图片判定）、探测缓存命中规则、缩略图缓存键、导入去重与失败处理、项目保存 / 加载与版本迁移、最近项目列表、播放推进、预览解码（帧换算、逐帧步进、预览尺寸、缓存淘汰、硬件加速解析、ffmpeg 参数），以及渲染计划（层级 / 出入点 / 混音 / 静音 / 隐藏 / 缺失素材）、滤镜图与编码参数、硬件编码器选择、进度解析、导出校验容差、拼接 / 音量 / 音视频分离。
 
 `FRAMETALE_ACCEPTANCE_MEDIA=<目录>` 时额外执行端到端验收测试：真实 ffprobe 探测一批媒体、ffmpeg 生成缩略图、保存项目后重新读取并校验。
 
@@ -217,15 +268,21 @@ cargo fmt                     # 格式化
 
 `FRAMETALE_DECODE_FIXTURE=<视频文件>` 时额外执行真实解码测试：连续取三个相邻时间点的帧，校验交付帧尺寸、请求序号与会话复用次数，并打印实际生效的解码方式。
 
-## 13. 依赖说明
+`FRAMETALE_EXPORT_FIXTURE=<目录>` 时执行真实导出验收：取目录中前 3 个视频，组装多片段主轨 + 叠加轨 + 分离音频轨，使用当前可用编码器导出并逐项校验。可选：
+
+- `FRAMETALE_EXPORT_OUT=<文件>`：输出位置（会保留文件）；
+- `FRAMETALE_EXPORT_PROJECT_OUT=<项目>`：保存一份同内容的 `.frametale`，可直接 `--open` 检查时间线。
+
+## 14. 依赖说明
 
 - `gpui` 与 `gpui_platform` 版本锁定在 `0.3.0`，`Cargo.lock` 已提交。
 - `gpui_platform::application()` 负责选择 Windows 平台后端，无需自行实现 `Platform`。
 - 若需升级 GPUI，先确认 `gpui_platform` 同步版本，再重新跑 `cargo check`。
 
-## 14. 下一步计划
+## 15. 下一步计划
 
-1. 预览合成：多轨叠加、变换与透明度；
+1. 预览合成：多轨叠加、变换与透明度，与导出的层级规则保持同源；
 2. 音频播放：与视频共用的时钟与音画同步；
-3. 导出管线：按时间线合成并编码；
-4. 解码性能：会话预热、跨片段预取与更细的硬件能力缓存。
+3. 转场、字幕与关键帧；
+4. 双遍编码 / 码率控制策略与更细的硬件编码参数；
+5. 渲染缓存、代理媒体与后台导出队列。

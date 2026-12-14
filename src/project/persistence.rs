@@ -85,6 +85,9 @@ fn migrate(mut value: Value) -> Result<Value, String> {
     if version < 3 {
         migrate_v2_to_v3(&mut value);
     }
+    if version < 4 {
+        migrate_v3_to_v4(&mut value);
+    }
 
     if let Some(map) = value.as_object_mut() {
         map.insert(
@@ -135,6 +138,30 @@ fn migrate_v2_to_v3(value: &mut Value) {
         for clip in clips {
             if let Some(map) = clip.as_object_mut() {
                 map.entry("source_in_ms").or_insert(Value::from(0));
+            }
+        }
+    }
+}
+
+/// v3 → v4：片段增加音量与音频开关，旧项目按原始音量、音频默认启用。
+fn migrate_v3_to_v4(value: &mut Value) {
+    let Some(tracks) = value
+        .get_mut("timeline")
+        .and_then(|timeline| timeline.get_mut("tracks"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+
+    for track in tracks {
+        let Some(clips) = track.get_mut("clips").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for clip in clips {
+            if let Some(map) = clip.as_object_mut() {
+                map.entry("volume")
+                    .or_insert(Value::from(crate::timeline::model::DEFAULT_CLIP_VOLUME));
+                map.entry("audio_enabled").or_insert(Value::Bool(true));
             }
         }
     }
@@ -255,6 +282,8 @@ mod tests {
             source_in_ms: 1_500,
             asset_id: Some(asset_id),
             missing: false,
+            audio_enabled: true,
+            volume: crate::timeline::model::DEFAULT_CLIP_VOLUME,
         });
         timeline.playhead_ms = 2_500;
 

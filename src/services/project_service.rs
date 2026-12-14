@@ -32,6 +32,8 @@ pub fn new_project_with(state: &mut AppState, name: &str, settings: ProjectSetti
     state.last_saved_at_ms = None;
     state.thumbnail_pending = 0;
     state.history.clear();
+    // 切换项目时丢弃旧的导出结果；运行中的任务会被 Drop 取消并清理临时文件。
+    state.export = crate::core::state::ExportState::default();
 }
 
 /// 校验工程参数（分辨率与帧率的合理范围）。
@@ -109,6 +111,7 @@ pub fn open_into(state: &mut AppState, path: PathBuf) -> Result<(), String> {
     state.last_saved_at_ms = Some(modified_ms(&path));
     state.thumbnail_pending = 0;
     state.history.clear();
+    state.export = crate::core::state::ExportState::default();
 
     media_service::restore_thumbnails(&mut state.media.assets);
     let missing = media_service::refresh_missing(&mut state.media);
@@ -319,6 +322,8 @@ pub fn load_sample_project(state: &mut AppState) {
             asset_id: Some(watermark),
             source_in_ms: 0,
             missing: false,
+            audio_enabled: true,
+            volume: crate::timeline::model::DEFAULT_CLIP_VOLUME,
         },
         Clip {
             id: Uuid::new_v4(),
@@ -329,6 +334,8 @@ pub fn load_sample_project(state: &mut AppState) {
             asset_id: Some(subtitle),
             source_in_ms: 0,
             missing: false,
+            audio_enabled: true,
+            volume: crate::timeline::model::DEFAULT_CLIP_VOLUME,
         },
     ];
     // V1 主视频
@@ -342,6 +349,8 @@ pub fn load_sample_project(state: &mut AppState) {
             asset_id: Some(sunset),
             source_in_ms: 0,
             missing: false,
+            audio_enabled: true,
+            volume: crate::timeline::model::DEFAULT_CLIP_VOLUME,
         },
         Clip {
             id: Uuid::new_v4(),
@@ -352,6 +361,8 @@ pub fn load_sample_project(state: &mut AppState) {
             asset_id: Some(aerial),
             source_in_ms: 0,
             missing: false,
+            audio_enabled: true,
+            volume: crate::timeline::model::DEFAULT_CLIP_VOLUME,
         },
         Clip {
             id: Uuid::new_v4(),
@@ -362,6 +373,8 @@ pub fn load_sample_project(state: &mut AppState) {
             asset_id: Some(portrait),
             source_in_ms: 0,
             missing: false,
+            audio_enabled: true,
+            volume: crate::timeline::model::DEFAULT_CLIP_VOLUME,
         },
         Clip {
             id: Uuid::new_v4(),
@@ -372,6 +385,8 @@ pub fn load_sample_project(state: &mut AppState) {
             asset_id: Some(outro),
             source_in_ms: 0,
             missing: false,
+            audio_enabled: true,
+            volume: crate::timeline::model::DEFAULT_CLIP_VOLUME,
         },
     ];
     // A1 音频
@@ -385,6 +400,8 @@ pub fn load_sample_project(state: &mut AppState) {
             asset_id: Some(music),
             source_in_ms: 0,
             missing: false,
+            audio_enabled: true,
+            volume: crate::timeline::model::DEFAULT_CLIP_VOLUME,
         },
         Clip {
             id: Uuid::new_v4(),
@@ -395,6 +412,8 @@ pub fn load_sample_project(state: &mut AppState) {
             asset_id: Some(ambience),
             source_in_ms: 0,
             missing: false,
+            audio_enabled: true,
+            volume: crate::timeline::model::DEFAULT_CLIP_VOLUME,
         },
     ];
 

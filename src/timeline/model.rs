@@ -12,6 +12,13 @@ use crate::media::model::MediaKind;
 /// 片段最短持续时间（毫秒），避免裁剪 / 分割产生不可见片段。
 pub const MIN_CLIP_MS: i64 = 100;
 
+/// 片段默认音量（原始音量）。
+pub const DEFAULT_CLIP_VOLUME: f32 = 1.0;
+/// 音量下限（静音）。
+pub const MIN_CLIP_VOLUME: f32 = 0.0;
+/// 音量上限（+6 dB）。
+pub const MAX_CLIP_VOLUME: f32 = 2.0;
+
 /// 轨道类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackKind {
@@ -61,6 +68,25 @@ pub struct Clip {
     pub asset_id: Option<Uuid>,
     /// 素材文件缺失时的标记（渲染为虚线边框）。
     pub missing: bool,
+    /// 是否使用片段自带音频。
+    ///
+    /// 视频片段的音频默认参与合成；执行「音视频分离」后置为 `false`，
+    /// 音频改由音频轨道上的独立片段承载。
+    #[serde(default = "default_clip_audio_enabled")]
+    pub audio_enabled: bool,
+    /// 片段音量倍率（0 为静音，1 为原始音量，上限 +6 dB）。
+    #[serde(default = "default_clip_volume")]
+    pub volume: f32,
+}
+
+/// 旧项目没有该字段时，视频片段默认带音频。
+fn default_clip_audio_enabled() -> bool {
+    true
+}
+
+/// 旧项目没有该字段时使用原始音量。
+fn default_clip_volume() -> f32 {
+    DEFAULT_CLIP_VOLUME
 }
 
 impl Clip {
@@ -92,7 +118,14 @@ impl Clip {
             source_in_ms: 0,
             asset_id,
             missing,
+            audio_enabled: true,
+            volume: DEFAULT_CLIP_VOLUME,
         }
+    }
+
+    /// 音量的百分比展示值。
+    pub fn volume_percent(&self) -> i32 {
+        (self.volume.clamp(MIN_CLIP_VOLUME, MAX_CLIP_VOLUME) * 100.0).round() as i32
     }
 
     /// 当前片段是否与某个时间点相交。

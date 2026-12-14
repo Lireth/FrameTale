@@ -18,11 +18,15 @@ use crate::core::icons::Icon;
 use crate::core::state::{AppState, ClipRef, PreviewFrame, PreviewState, PreviewTarget, Selection};
 use crate::core::theme::{metrics, Theme, FONT_UI};
 use crate::engine::decoder::{self, FrameKey, Request};
+use crate::engine::export::job::{self, ExportEvent, ExportRequest};
+use crate::engine::export::{ExportProgress, ExportSettings, ExportStage};
 use crate::engine::playback;
 use crate::engine::probe::Ffprobe;
+use crate::engine::render_plan;
 use crate::engine::thumbnail::Ffmpeg;
 use crate::media::library as media_library;
 use crate::project::model::{Project, ProjectSettings};
+use crate::services::export_service;
 use crate::services::media_service::{self, ImportOutcome, ThumbnailUpdate};
 use crate::services::{project_service, timeline_service};
 use crate::timeline::model::TrackKind;
@@ -108,6 +112,8 @@ pub struct Workbench {
     drag: TimelineDrag,
     /// 预览泵是否在运行（播放或等待解码结果）。
     preview_pump: bool,
+    /// 导出进度泵是否在运行。
+    export_pump: bool,
     /// 上一帧的时间，用于按墙钟推进播放头。
     last_tick: Option<Instant>,
     /// 最近一次预览请求对应的帧键。
@@ -170,6 +176,7 @@ impl Workbench {
             scrub_bounds: Rc::new(Cell::new(None)),
             drag: TimelineDrag::None,
             preview_pump: false,
+            export_pump: false,
             last_tick: None,
             preview_requested_key: None,
             preview_retries: 0,
@@ -266,7 +273,10 @@ impl Workbench {
                 self.start_import(cx);
                 return;
             }
-            CommandId::ExportVideo => {}
+            CommandId::ExportVideo => {
+                self.open_export(cx);
+                return;
+            }
             CommandId::Quit => {
                 cx.quit();
                 return;
@@ -328,6 +338,28 @@ impl Workbench {
                     }
                 }
             }
+            CommandId::ConcatClips => {
+                self.state.begin_change();
+                match timeline_service::concat_selected(&mut self.state) {
+                    Ok(count) => {
+                        self.state.mark_dirty();
+                        self.show_toast(
+                            Toast::info(
+                                format!("已拼接 {count} 个片段"),
+                                "片段已按当前顺序首尾相接，入点与时长保持不变",
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        self.state.discard_last_change();
+                        self.show_toast(Toast::warning("无法拼接", error), cx);
+                    }
+                }
+            }
+            CommandId::SeparateAudio => {
+                self.separate_selected_audio(cx);
+            }
             CommandId::FocusSearch => {
                 self.search
                     .update(cx, |field, cx| field.focus_and_select_all(window, cx));
@@ -378,6 +410,8 @@ impl Workbench {
                 | CommandId::Redo
                 | CommandId::PasteClips
                 | CommandId::DuplicateClips
+                | CommandId::ConcatClips
+                | CommandId::SeparateAudio
                 | CommandId::DeleteClip
                 | CommandId::SplitClip
                 | CommandId::AddVideoTrack
@@ -847,6 +881,462 @@ impl Workbench {
                 self.show_toast(Toast::warning("删除轨道失败", error), cx);
             }
         }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // 导出
+    // ------------------------------------------------------------------
+
+    /// 打开导出面板（正在导出时显示进度，已有结果时显示校验结果）。
+    fn open_export(&mut self, cx: &mut Context<Self>) {
+        let fresh = !self.state.export.is_running()
+            && self.state.export.report.is_none()
+            && self.state.export.error.is_none()
+            && !self.state.export.is_finished();
+        if fresh {
+            // 首次打开：用当前项目参数初始化一次；输出路径若已选择则保留。
+            self.state.export.settings = ExportSettings::for_project(&self.state.project.settings);
+            if self.state.export.output.is_none() {
+                self.state.export.output =
+                    Some(export_service::default_output_path(&self.state.project));
+            }
+            self.state.export.overwrite_armed = false;
+            self.state.export.progress = ExportProgress {
+                stage: ExportStage::Preparing,
+                total_ms: self.state.timeline.content_duration_ms(),
+                ..Default::default()
+            };
+        }
+        self.modal = Some(Modal::Export);
+        self.ensure_encoder_detection(cx);
+        cx.notify();
+    }
+
+    /// 后台检测可用编码器（真实编码验证，结果会缓存）。
+    fn ensure_encoder_detection(&mut self, cx: &mut Context<Self>) {
+        if self.state.export.probes.is_some() || self.state.export.probing {
+            return;
+        }
+        if self.state.ffmpeg.is_none() {
+            return;
+        }
+
+        self.state.export.probing = true;
+        let ffmpeg = self.state.ffmpeg.clone();
+        let executor = cx.background_executor().clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move { export_service::detect_encoders(ffmpeg) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.state.export.probing = false;
+                match result {
+                    Ok(probes) => this.state.export.probes = Some(probes),
+                    Err(error) => this.state.export.error = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    /// 选择导出分辨率档位（短边像素）。
+    pub fn set_export_resolution(&mut self, short_edge: u32, cx: &mut Context<Self>) {
+        self.state.export.settings.apply_short_edge(short_edge);
+        cx.notify();
+    }
+
+    /// 选择导出帧率。
+    pub fn set_export_fps(&mut self, fps: f64, cx: &mut Context<Self>) {
+        self.state.export.settings.fps = fps;
+        cx.notify();
+    }
+
+    /// 选择视频码率。
+    pub fn set_export_bitrate(&mut self, kbps: u32, cx: &mut Context<Self>) {
+        self.state.export.settings.bitrate_kbps = kbps;
+        cx.notify();
+    }
+
+    /// 设置输出路径（自动补 `.mp4`），并重置覆盖确认。
+    pub fn set_export_output(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.state.export.output = Some(export_service::ensure_mp4_extension(path));
+        self.state.export.overwrite_armed = false;
+        self.state.export.error = None;
+        cx.notify();
+    }
+
+    /// 弹出系统保存对话框选择输出位置。
+    pub fn pick_export_output(&mut self, cx: &mut Context<Self>) {
+        let current = self
+            .state
+            .export
+            .output
+            .clone()
+            .unwrap_or_else(|| export_service::default_output_path(&self.state.project));
+        let default_name = current
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| export_service::sanitize_file_name(&self.state.project.name));
+        let start_dir = current
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(crate::project::persistence::default_project_dir);
+        let executor = cx.background_executor().clone();
+
+        cx.spawn(async move |this, cx| {
+            let picked = executor
+                .spawn(async move { export_service::pick_output_path(&default_name, &start_dir) })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            this.update(cx, |this, cx| this.set_export_output(path, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// 开始导出。
+    ///
+    /// 输出文件已存在时，第一次点击只做覆盖确认，不会启动任务。
+    pub fn start_export(&mut self, cx: &mut Context<Self>) {
+        if self.state.export.is_running() {
+            return;
+        }
+        let Some(ffmpeg) = self.state.ffmpeg.clone() else {
+            self.show_toast(
+                Toast::warning("无法导出", "未检测到 ffmpeg，请先安装或在设置中指定路径"),
+                cx,
+            );
+            return;
+        };
+        let Some(output) = self.state.export.output.clone() else {
+            self.state.export.error = Some("请先选择输出位置".to_string());
+            cx.notify();
+            return;
+        };
+        let output = export_service::ensure_mp4_extension(output);
+        self.state.export.output = Some(output.clone());
+
+        let plan = match render_plan::build(
+            &self.state.project.settings,
+            &self.state.media,
+            &self.state.timeline,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.state.export.error = Some(error.clone());
+                self.state.export.progress.stage = ExportStage::Failed;
+                self.show_toast(Toast::warning("无法导出", error), cx);
+                cx.notify();
+                return;
+            }
+        };
+
+        if output.exists() && !self.state.export.overwrite_armed {
+            self.state.export.overwrite_armed = true;
+            self.state.export.error = Some(format!(
+                "文件已存在：{}；再次点击「开始导出」将覆盖该文件",
+                output.to_string_lossy()
+            ));
+            cx.notify();
+            return;
+        }
+
+        let settings = self.state.export.settings.clone();
+        if let Err(error) = settings.validate() {
+            self.state.export.error = Some(error.clone());
+            self.show_toast(Toast::warning("导出参数无效", error), cx);
+            cx.notify();
+            return;
+        }
+
+        let request = ExportRequest {
+            plan,
+            settings,
+            output,
+            allow_overwrite: self.state.export.overwrite_armed,
+            probes: self.state.export.probes.clone().unwrap_or_default(),
+        };
+
+        match job::start(ffmpeg, self.state.ffprobe.clone(), request) {
+            Ok(job) => {
+                self.state.export.job = Some(job);
+                self.state.export.report = None;
+                self.state.export.error = None;
+                self.state.export.overwrite_armed = false;
+                self.state.export.progress = ExportProgress {
+                    stage: ExportStage::Preparing,
+                    total_ms: self.state.timeline.content_duration_ms(),
+                    message: "正在准备渲染任务".to_string(),
+                    ..Default::default()
+                };
+                self.ensure_export_pump(cx);
+                self.show_toast(
+                    Toast::info("开始导出", "已生成时间线渲染任务，正在准备编码"),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.state.export.overwrite_armed = false;
+                self.state.export.error = Some(error.clone());
+                self.show_toast(Toast::warning("无法启动导出", error), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 取消正在运行的导出。
+    pub fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.state.export.job.as_ref() {
+            job.cancel();
+            self.state.export.progress.message = "正在取消…".to_string();
+            cx.notify();
+        }
+    }
+
+    /// 把面板恢复到设置状态，准备下一次导出。
+    pub fn reset_export_panel(&mut self, cx: &mut Context<Self>) {
+        if self.state.export.is_running() {
+            return;
+        }
+        self.state.export.progress = ExportProgress {
+            stage: ExportStage::Preparing,
+            total_ms: self.state.timeline.content_duration_ms(),
+            ..Default::default()
+        };
+        self.state.export.report = None;
+        self.state.export.error = None;
+        self.state.export.overwrite_armed = false;
+        cx.notify();
+    }
+
+    fn ensure_export_pump(&mut self, cx: &mut Context<Self>) {
+        if self.export_pump {
+            return;
+        }
+        self.export_pump = true;
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+
+            let keep_going = this
+                .update(cx, |this, cx| this.export_tick(cx))
+                .unwrap_or(false);
+            if !keep_going {
+                this.update(cx, |this, _cx| this.export_pump = false).ok();
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// 消费导出事件；返回 `true` 表示任务仍在进行。
+    fn export_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut notices: Vec<Toast> = Vec::new();
+        let mut finished = false;
+        let mut events = Vec::new();
+
+        let thread_finished = if let Some(job) = self.state.export.job.as_ref() {
+            while let Some(event) = job.try_recv() {
+                events.push(event);
+            }
+            let thread_finished = job.is_finished();
+            if thread_finished {
+                // 线程已经退出，它发出的事件此刻一定已经在通道里；
+                // 再取一次，避免把「刚发完终止事件」误判为异常。
+                while let Some(event) = job.try_recv() {
+                    events.push(event);
+                }
+            }
+            thread_finished
+        } else {
+            true
+        };
+
+        for event in events {
+            if self.apply_export_event(event, &mut notices) {
+                finished = true;
+            }
+        }
+
+        if !finished && thread_finished {
+            let error = "导出线程意外结束，未收到结果".to_string();
+            self.state.export.progress.stage = ExportStage::Failed;
+            self.state.export.error = Some(error.clone());
+            notices.push(Toast::warning("导出失败", error));
+            finished = true;
+        }
+
+        if finished {
+            self.state.export.job = None;
+        }
+
+        for toast in notices {
+            self.show_toast(toast, cx);
+        }
+        cx.notify();
+        !finished
+    }
+
+    /// 应用单个导出事件；返回 `true` 表示任务结束。
+    fn apply_export_event(&mut self, event: ExportEvent, notices: &mut Vec<Toast>) -> bool {
+        match event {
+            ExportEvent::Started { encoder, note } => {
+                self.state.export.progress.stage = ExportStage::Encoding;
+                self.state.export.progress.encoder = Some(encoder);
+                self.state.export.progress.message =
+                    note.unwrap_or_else(|| format!("使用 {} 编码", encoder.label()));
+                false
+            }
+            ExportEvent::Progress(progress) => {
+                self.state.export.progress = progress;
+                false
+            }
+            ExportEvent::Verifying => {
+                self.state.export.progress.stage = ExportStage::Verifying;
+                self.state.export.progress.processed_ms = self.state.export.progress.total_ms;
+                self.state.export.progress.message =
+                    "编码完成，正在用 FFprobe 校验输出".to_string();
+                false
+            }
+            ExportEvent::Finished(report) => {
+                let verified_ok = report.ok();
+                let verified = report.verify.verified;
+                let failures = report.verify.failure_count();
+                let encoder = report.encoder;
+                let fallback = report.used_fallback;
+                let output = report.output.to_string_lossy().to_string();
+                let report = *report;
+
+                self.state.export.progress.stage = ExportStage::Completed;
+                self.state.export.progress.processed_ms = self.state.export.progress.total_ms;
+                self.state.export.progress.message = if !verified {
+                    "导出完成；未检测到 ffprobe，未能校验".to_string()
+                } else if verified_ok {
+                    "导出完成，已通过 FFprobe 校验".to_string()
+                } else {
+                    format!("导出完成，但 {failures} 项校验未通过")
+                };
+                self.state.export.report = Some(report);
+
+                let detail = format!(
+                    "{} · {output}{}",
+                    encoder.label(),
+                    if fallback {
+                        " · 已回退软件编码"
+                    } else {
+                        ""
+                    }
+                );
+                notices.push(if verified_ok {
+                    Toast::info("导出完成", detail)
+                } else if !verified {
+                    Toast::warning("导出完成（未校验）", detail)
+                } else {
+                    Toast::warning("导出完成但校验未通过", detail)
+                });
+                true
+            }
+            ExportEvent::Failed { stage, error } => {
+                self.state.export.progress.stage = stage;
+                self.state.export.error = Some(error.clone());
+                self.state.export.progress.message = error.clone();
+                notices.push(Toast::warning("导出失败", error));
+                true
+            }
+            ExportEvent::Cancelled => {
+                self.state.export.progress.stage = ExportStage::Cancelled;
+                self.state.export.progress.message = "已取消导出，临时文件已清理".to_string();
+                notices.push(Toast::warning(
+                    "已取消导出",
+                    "未完成的临时文件已清理，原输出文件未受影响",
+                ));
+                true
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 音量与音视频分离
+    // ------------------------------------------------------------------
+
+    /// 调整选中片段的音量（步长见调用方）。
+    pub fn adjust_clip_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let Some(clip_ref) = self.state.selection.clip_refs().first().copied() else {
+            return;
+        };
+        let Some(current) = self
+            .state
+            .timeline
+            .clip(clip_ref.track_id, clip_ref.clip_id)
+            .map(|clip| clip.volume)
+        else {
+            return;
+        };
+        let next = (current + delta).clamp(
+            crate::timeline::model::MIN_CLIP_VOLUME,
+            crate::timeline::model::MAX_CLIP_VOLUME,
+        );
+        self.apply_selection_volume(clip_ref, next, cx);
+    }
+
+    /// 恢复选中片段的原始音量。
+    pub fn reset_clip_volume(&mut self, cx: &mut Context<Self>) {
+        let Some(clip_ref) = self.state.selection.clip_refs().first().copied() else {
+            return;
+        };
+        self.apply_selection_volume(clip_ref, crate::timeline::model::DEFAULT_CLIP_VOLUME, cx);
+    }
+
+    fn apply_selection_volume(&mut self, clip_ref: ClipRef, volume: f32, cx: &mut Context<Self>) {
+        self.state.begin_change();
+        match timeline_service::set_clip_volume(&mut self.state, clip_ref, volume) {
+            Ok(_) => {
+                self.state.mark_dirty();
+            }
+            Err(error) => {
+                self.state.discard_last_change();
+                self.show_toast(Toast::warning("无法调整音量", error), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 把选中视频片段的音频分离到音频轨道。
+    pub fn separate_selected_audio(&mut self, cx: &mut Context<Self>) {
+        let refs = self.state.selection.clip_refs().to_vec();
+        if refs.is_empty() {
+            self.show_toast(Toast::warning("无法分离音频", "请先选择视频片段"), cx);
+            return;
+        }
+
+        self.state.begin_change();
+        match timeline_service::separate_audio(&mut self.state, &refs) {
+            Ok(count) => {
+                self.state.mark_dirty();
+                self.show_toast(
+                    Toast::info(
+                        format!("已分离 {count} 段音频"),
+                        "原片段保留画面，声音已移到音频轨道，可单独调节音量",
+                    ),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.state.discard_last_change();
+                self.show_toast(Toast::warning("无法分离音频", error), cx);
+            }
+        }
+        self.ensure_preview_pump(cx);
         cx.notify();
     }
 

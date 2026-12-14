@@ -6,9 +6,9 @@ use gpui::{div, img, px, Div, InteractiveElement, ObjectFit};
 use crate::core::icons::{icon, Icon};
 use crate::core::state::{AppState, Selection};
 use crate::core::theme::{metrics, radius, weight, Theme, FONT_MONO};
-use crate::media::model::MediaAsset;
+use crate::media::model::{MediaAsset, MediaKind};
 use crate::timeline::model::{Clip, Track, TrackKind};
-use crate::ui::widgets::button::icon_button;
+use crate::ui::widgets::button::{icon_button, small_button};
 use crate::ui::workbench::Workbench;
 use crate::utils::clock::format_timestamp;
 use crate::utils::format::format_bytes;
@@ -117,7 +117,7 @@ pub fn render(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>
                             clip.kind.icon(),
                         ))
                         .child(divider(theme))
-                        .child(clip_sections(state, track, clip, theme));
+                        .child(clip_sections(state, track, clip, theme, cx));
                 } else {
                     body = body.child(empty_state(theme));
                 }
@@ -464,8 +464,17 @@ fn track_sections(state: &AppState, track: &Track, theme: &Theme) -> Div {
         )
 }
 
-fn clip_sections(state: &AppState, track: &Track, clip: &Clip, theme: &Theme) -> Div {
+fn clip_sections(
+    state: &AppState,
+    track: &Track,
+    clip: &Clip,
+    theme: &Theme,
+    cx: &mut gpui::Context<Workbench>,
+) -> Div {
     let fps = state.project.settings.fps;
+    let asset = clip
+        .asset_id
+        .and_then(|asset_id| state.media.find(asset_id));
     let mut sections = div().flex().flex_col().gap(px(3.0));
 
     sections = sections
@@ -519,18 +528,80 @@ fn clip_sections(state: &AppState, track: &Track, clip: &Clip, theme: &Theme) ->
             false,
         ));
 
-    if let Some(asset_id) = clip.asset_id {
-        if let Some(asset) = state.media.find(asset_id) {
-            sections = sections
-                .child(divider(theme))
-                .child(section_title(theme, "源素材"))
-                .child(prop_row(theme, "名称", asset.name.clone(), false))
-                .child(prop_row(theme, "分辨率", asset.resolution_label(), true))
-                .child(prop_row(theme, "帧率", asset.fps_label(), true))
-                .child(prop_row(theme, "编码", asset.codec_label(), true));
+    if let Some(asset) = asset {
+        sections = sections
+            .child(divider(theme))
+            .child(section_title(theme, "源素材"))
+            .child(prop_row(theme, "名称", asset.name.clone(), false))
+            .child(prop_row(theme, "分辨率", asset.resolution_label(), true))
+            .child(prop_row(theme, "帧率", asset.fps_label(), true))
+            .child(prop_row(theme, "编码", asset.codec_label(), true));
 
-            if let Some(note) = &asset.note {
-                sections = sections.child(note_row(theme, note));
+        if let Some(note) = &asset.note {
+            sections = sections.child(note_row(theme, note));
+        }
+    }
+
+    // 音频：音量调整与音视频分离。
+    sections = sections
+        .child(divider(theme))
+        .child(section_title(theme, "音频"));
+
+    let has_audio_stream = asset
+        .map(|asset| asset.audio_codec.is_some())
+        .unwrap_or(clip.kind == MediaKind::Audio);
+    let editable = !track.locked;
+
+    if clip.kind == MediaKind::Image {
+        sections = sections.child(prop_row(theme, "音频", "图片没有音频".to_string(), false));
+    } else {
+        sections = sections
+            .child(prop_row(
+                theme,
+                "音量",
+                format!("{}%", clip.volume_percent()),
+                true,
+            ))
+            .child(volume_controls(clip, editable, theme, cx));
+
+        if clip.kind == MediaKind::Audio {
+            sections = sections.child(prop_row(
+                theme,
+                "来源",
+                "音频轨道片段（参与混音）".to_string(),
+                false,
+            ));
+        } else {
+            sections = sections.child(prop_row(
+                theme,
+                "内嵌音频",
+                if !has_audio_stream {
+                    "素材没有音频流".to_string()
+                } else if clip.audio_enabled {
+                    "启用（参与混音）".to_string()
+                } else {
+                    "已分离 / 已关闭".to_string()
+                },
+                false,
+            ));
+
+            if has_audio_stream && clip.audio_enabled && editable {
+                sections = sections.child(
+                    div().flex().justify_end().child(
+                        small_button(
+                            crate::ui::widgets::element_id("clip-separate", clip.id),
+                            theme,
+                            "分离音频",
+                            Some(Icon::Volume),
+                            true,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.separate_selected_audio(cx);
+                            },
+                        )),
+                    ),
+                );
             }
         }
     }
@@ -545,10 +616,57 @@ fn clip_sections(state: &AppState, track: &Track, clip: &Clip, theme: &Theme) ->
                 .pt(px(4.0))
                 .text_size(px(10.0))
                 .text_color(theme.text_disabled)
-                .child("画面变换与关键帧将在剪辑引擎阶段接入"),
+                .child("画面变换与关键帧将在后续版本接入"),
         );
 
     sections
+}
+
+/// 音量快捷按钮：-10% / 重置 / +10%。
+fn volume_controls(
+    clip: &Clip,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut gpui::Context<Workbench>,
+) -> Div {
+    let mut row = div().flex().items_center().gap(px(6.0));
+
+    let mut down = small_button(
+        crate::ui::widgets::element_id("clip-volume-down", clip.id),
+        theme,
+        "-10%",
+        None,
+        enabled,
+    );
+    let mut reset = small_button(
+        crate::ui::widgets::element_id("clip-volume-reset", clip.id),
+        theme,
+        "重置",
+        None,
+        enabled,
+    );
+    let mut up = small_button(
+        crate::ui::widgets::element_id("clip-volume-up", clip.id),
+        theme,
+        "+10%",
+        None,
+        enabled,
+    );
+
+    if enabled {
+        down = down.on_click(cx.listener(|this, _event, _window, cx| {
+            this.adjust_clip_volume(-0.1, cx);
+        }));
+        reset = reset.on_click(cx.listener(|this, _event, _window, cx| {
+            this.reset_clip_volume(cx);
+        }));
+        up = up.on_click(cx.listener(|this, _event, _window, cx| {
+            this.adjust_clip_volume(0.1, cx);
+        }));
+    }
+
+    row = row.child(down).child(reset).child(up);
+    row
 }
 
 fn note_row(theme: &Theme, note: &str) -> Div {

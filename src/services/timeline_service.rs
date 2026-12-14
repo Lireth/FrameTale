@@ -7,7 +7,9 @@ use uuid::Uuid;
 
 use crate::core::state::{AppState, ClipRef, Selection};
 use crate::media::model::MediaKind;
-use crate::timeline::model::{Clip, ClipboardClip, Track, TrackKind, MIN_CLIP_MS};
+use crate::timeline::model::{
+    Clip, ClipboardClip, Track, TrackKind, MAX_CLIP_VOLUME, MIN_CLIP_MS, MIN_CLIP_VOLUME,
+};
 
 /// 素材缺失时的默认片段时长（毫秒）。
 const DEFAULT_CLIP_MS: i64 = 5_000;
@@ -209,6 +211,8 @@ pub fn split_clip(state: &mut AppState, clip_ref: ClipRef, at_ms: i64) -> Result
         source_in_ms: clip.source_in_ms + left_duration,
         asset_id: clip.asset_id,
         missing: clip.missing,
+        audio_enabled: clip.audio_enabled,
+        volume: clip.volume,
     };
     let right_ref = ClipRef::new(clip_ref.track_id, right.id);
 
@@ -385,6 +389,164 @@ pub fn duplicate_selection(state: &mut AppState) -> Result<usize, String> {
     }
     state.selection = Selection::Clips(created.clone());
     Ok(created.len())
+}
+
+/// 把选中片段在各自轨道内首尾相接（按当前开始时间排序），返回被移动的片段数。
+///
+/// 这就是「多片段拼接」：片段本身不改变入点 / 出点，只消除片段之间的空隙，
+/// 导出的顺序与时间线上看到的顺序完全一致。
+pub fn concat_selected(state: &mut AppState) -> Result<usize, String> {
+    let refs = state.selection.clip_refs().to_vec();
+    if refs.len() < 2 {
+        return Err("请选择至少两个片段".to_string());
+    }
+
+    // 按轨道分组，锁定轨道上的片段不参与拼接。
+    let mut groups: std::collections::BTreeMap<Uuid, Vec<Uuid>> = std::collections::BTreeMap::new();
+    for clip_ref in &refs {
+        let unlocked = state
+            .timeline
+            .track(clip_ref.track_id)
+            .map(|track| !track.locked)
+            .unwrap_or(false);
+        if unlocked
+            && state
+                .timeline
+                .clip(clip_ref.track_id, clip_ref.clip_id)
+                .is_some()
+        {
+            groups
+                .entry(clip_ref.track_id)
+                .or_default()
+                .push(clip_ref.clip_id);
+        }
+    }
+
+    let mut moved = 0;
+    for (track_id, clip_ids) in groups {
+        let Some(track) = state.timeline.track(track_id) else {
+            continue;
+        };
+        let mut clips: Vec<Clip> = track
+            .clips
+            .iter()
+            .filter(|clip| clip_ids.contains(&clip.id))
+            .cloned()
+            .collect();
+        if clips.len() < 2 {
+            continue;
+        }
+        clips.sort_by_key(|clip| clip.start_ms);
+
+        let mut cursor = clips[0].start_ms;
+        for clip in clips {
+            if clip.start_ms != cursor {
+                moved += 1;
+            }
+            if let Some(stored) = state.timeline.clip_mut(track_id, clip.id) {
+                stored.start_ms = cursor;
+            }
+            cursor += clip.duration_ms;
+        }
+        if let Some(track) = state.timeline.track_mut(track_id) {
+            track.clips.sort_by_key(|clip| clip.start_ms);
+        }
+    }
+
+    if moved == 0 {
+        return Err("选中的片段已经是连续排列".to_string());
+    }
+    Ok(moved)
+}
+
+/// 设置片段音量（0 为静音，1 为原始音量），返回实际生效的值。
+pub fn set_clip_volume(
+    state: &mut AppState,
+    clip_ref: ClipRef,
+    volume: f32,
+) -> Result<f32, String> {
+    ensure_unlocked(state, clip_ref.track_id)?;
+    let clip = state
+        .timeline
+        .clip_mut(clip_ref.track_id, clip_ref.clip_id)
+        .ok_or_else(|| "片段不存在".to_string())?;
+    let value = volume.clamp(MIN_CLIP_VOLUME, MAX_CLIP_VOLUME);
+    clip.volume = value;
+    Ok(value)
+}
+
+/// 把选中视频片段的音频分离到音频轨道。
+///
+/// 原片段保留画面并关闭内嵌音频；音频轨道上生成一个引用同一素材、同一入点与
+/// 时长的音频片段，音量沿用原片段。返回分离出的音频片段数量。
+pub fn separate_audio(state: &mut AppState, refs: &[ClipRef]) -> Result<usize, String> {
+    let mut targets: Vec<(ClipRef, Clip)> = Vec::new();
+
+    for clip_ref in refs {
+        let Some(track) = state.timeline.track(clip_ref.track_id) else {
+            continue;
+        };
+        if !track.is_video_like() || track.locked {
+            continue;
+        }
+        let Some(clip) = track.clip(clip_ref.clip_id).cloned() else {
+            continue;
+        };
+        if clip.kind == MediaKind::Image || !clip.audio_enabled {
+            continue;
+        }
+        let has_audio = clip
+            .asset_id
+            .and_then(|asset_id| state.media.find(asset_id))
+            .map(|asset| asset.audio_codec.is_some())
+            .unwrap_or(false);
+        if has_audio {
+            targets.push((*clip_ref, clip));
+        }
+    }
+
+    if targets.is_empty() {
+        return Err("所选片段没有可分离的音频".to_string());
+    }
+
+    let audio_track_id = match state
+        .timeline
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Audio && !track.locked)
+        .map(|track| track.id)
+    {
+        Some(id) => id,
+        None => {
+            if state
+                .timeline
+                .tracks
+                .iter()
+                .any(|track| track.kind == TrackKind::Audio)
+            {
+                return Err("音频轨道已锁定，无法分离音频".to_string());
+            }
+            add_track(state, TrackKind::Audio)
+        }
+    };
+
+    let count = targets.len();
+    for (clip_ref, clip) in targets {
+        let mut audio = clip.clone();
+        audio.id = Uuid::new_v4();
+        audio.kind = MediaKind::Audio;
+        audio.name = format!("{} · 音频", clip.name);
+        audio.audio_enabled = true;
+
+        if let Some(original) = state.timeline.clip_mut(clip_ref.track_id, clip_ref.clip_id) {
+            original.audio_enabled = false;
+        }
+        if let Some(track) = state.timeline.track_mut(audio_track_id) {
+            track.insert_clip(audio);
+        }
+    }
+
+    Ok(count)
 }
 
 /// 新增轨道，返回轨道 id。
@@ -667,5 +829,94 @@ mod tests {
 
         remove_track(&mut state, video).unwrap();
         assert_eq!(state.timeline.tracks.len(), 4);
+    }
+
+    #[test]
+    fn concat_removes_gaps_without_changing_source_ranges() {
+        let (mut state, asset_id) = state_with_asset(MediaKind::Video, Some(3_000));
+        let track = video_track(&state);
+        let first = add_asset_clip(&mut state, asset_id, track, 0).unwrap();
+        let second = add_asset_clip(&mut state, asset_id, track, 8_000).unwrap();
+        // 第二段裁剪出独立的入点
+        trim_clip_start(&mut state, second, 9_000).unwrap();
+
+        state.selection = Selection::Clips(vec![first, second]);
+        let moved = concat_selected(&mut state).expect("应能拼接");
+        assert_eq!(moved, 1);
+
+        let clips = &state.timeline.track(track).unwrap().clips;
+        assert_eq!(clips[0].start_ms, 0);
+        assert_eq!(clips[1].start_ms, 3_000);
+        assert_eq!(clips[1].source_in_ms, 1_000);
+        assert_eq!(clips[1].duration_ms, 2_000);
+    }
+
+    #[test]
+    fn concat_requires_two_clips() {
+        let (mut state, asset_id) = state_with_asset(MediaKind::Video, Some(3_000));
+        let track = video_track(&state);
+        let only = add_asset_clip(&mut state, asset_id, track, 0).unwrap();
+        state.selection = Selection::Clips(vec![only]);
+        assert!(concat_selected(&mut state).is_err());
+    }
+
+    #[test]
+    fn volume_is_clamped() {
+        let (mut state, asset_id) = state_with_asset(MediaKind::Video, Some(3_000));
+        let track = video_track(&state);
+        let clip_ref = add_asset_clip(&mut state, asset_id, track, 0).unwrap();
+
+        assert_eq!(set_clip_volume(&mut state, clip_ref, 0.5).unwrap(), 0.5);
+        assert_eq!(
+            set_clip_volume(&mut state, clip_ref, 99.0).unwrap(),
+            MAX_CLIP_VOLUME
+        );
+        assert_eq!(
+            set_clip_volume(&mut state, clip_ref, -1.0).unwrap(),
+            MIN_CLIP_VOLUME
+        );
+        assert_eq!(
+            state.timeline.clip(track, clip_ref.clip_id).unwrap().volume,
+            MIN_CLIP_VOLUME
+        );
+    }
+
+    #[test]
+    fn separate_audio_moves_sound_to_audio_track() {
+        let (mut state, asset_id) = state_with_asset(MediaKind::Video, Some(5_000));
+        let track = video_track(&state);
+        let audio_track = state
+            .timeline
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio)
+            .map(|track| track.id)
+            .unwrap();
+        let clip_ref = add_asset_clip(&mut state, asset_id, track, 1_000).unwrap();
+        // state_with_asset 的素材默认没有 audio_codec，这里补上以模拟真实视频
+        state.media.assets[0].audio_codec = Some("aac".to_string());
+
+        let count = separate_audio(&mut state, &[clip_ref]).expect("应能分离音频");
+        assert_eq!(count, 1);
+
+        let video = state.timeline.clip(track, clip_ref.clip_id).unwrap();
+        assert!(!video.audio_enabled);
+        assert_eq!(video.kind, MediaKind::Video);
+
+        let audio_clips = &state.timeline.track(audio_track).unwrap().clips;
+        assert_eq!(audio_clips.len(), 1);
+        assert_eq!(audio_clips[0].kind, MediaKind::Audio);
+        assert_eq!(audio_clips[0].start_ms, 1_000);
+        assert_eq!(audio_clips[0].duration_ms, 5_000);
+        assert_eq!(audio_clips[0].source_in_ms, 0);
+        assert_eq!(audio_clips[0].asset_id, Some(asset_id));
+    }
+
+    #[test]
+    fn separate_audio_without_audio_stream_fails() {
+        let (mut state, asset_id) = state_with_asset(MediaKind::Video, Some(5_000));
+        let track = video_track(&state);
+        let clip_ref = add_asset_clip(&mut state, asset_id, track, 0).unwrap();
+        assert!(separate_audio(&mut state, &[clip_ref]).is_err());
     }
 }

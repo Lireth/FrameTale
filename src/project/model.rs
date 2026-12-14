@@ -9,7 +9,8 @@ use uuid::Uuid;
 ///
 /// - 版本 2：素材携带源文件状态（`missing` / `source_modified_ms`）。
 /// - 版本 3：片段携带源素材入点（`source_in_ms`），支持裁剪与分割。
-pub const PROJECT_SCHEMA_VERSION: u32 = 3;
+/// - 版本 4：片段携带音量（`volume`）与音频开关（`audio_enabled`），支持音频混合与音视频分离。
+pub const PROJECT_SCHEMA_VERSION: u32 = 4;
 
 /// 项目文件统一扩展名。
 pub const PROJECT_EXTENSION: &str = "frametale";

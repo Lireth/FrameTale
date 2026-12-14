@@ -86,6 +86,20 @@ pub fn render(state: &AppState, theme: &Theme) -> Div {
             );
     }
 
+    if state.export.is_running() {
+        let progress = &state.export.progress;
+        let percent = (progress.fraction() * 100.0).round() as i32;
+        middle = middle
+            .child(div().w(px(1.0)).h(px(10.0)).bg(theme.border))
+            .child(div().text_color(theme.accent).child(format!(
+                "导出 {} · {}% · {} / {}",
+                progress.stage.label(),
+                percent,
+                format_clock(progress.processed_ms),
+                format_clock(progress.total_ms)
+            )));
+    }
+
     div()
         .h(px(metrics::STATUS_H))
         .w_full()

@@ -3,6 +3,7 @@
 //! 阻塞型工作（系统文件对话框、ffprobe 子进程）统一放到 Tokio 的阻塞线程池，
 //! 避免占用 UI 线程与 GPUI 的前台执行器。
 
+pub mod export_service;
 pub mod media_service;
 pub mod project_service;
 pub mod timeline_service;

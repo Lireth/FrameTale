@@ -60,6 +60,8 @@ pub enum CommandId {
     CopyClips,
     PasteClips,
     DuplicateClips,
+    ConcatClips,
+    SeparateAudio,
     FocusSearch,
     SplitClip,
     DeleteClip,
@@ -121,6 +123,8 @@ impl CommandId {
             CommandId::CopyClips => "复制片段",
             CommandId::PasteClips => "粘贴片段",
             CommandId::DuplicateClips => "复制一份",
+            CommandId::ConcatClips => "首尾相接（拼接）",
+            CommandId::SeparateAudio => "音视频分离",
             CommandId::FocusSearch => "搜索素材",
             CommandId::SplitClip => "分割片段",
             CommandId::DeleteClip => "删除片段",
@@ -182,7 +186,16 @@ impl CommandId {
             | CommandId::Shortcuts
             | CommandId::About
             | CommandId::Quit => Availability::Ready,
-            CommandId::ExportVideo => Availability::NotImplemented("导出管线将在剪辑引擎阶段接入"),
+            CommandId::ExportVideo => {
+                if state.ffmpeg.is_none() {
+                    Availability::Disabled("未检测到 ffmpeg，无法导出")
+                } else if state.timeline.content_duration_ms() <= 0 {
+                    Availability::Disabled("时间线为空")
+                } else {
+                    // 导出进行中也允许打开面板查看进度 / 取消任务。
+                    Availability::Ready
+                }
+            }
             CommandId::Undo => {
                 if state.history.can_undo() {
                     Availability::Ready
@@ -230,6 +243,38 @@ impl CommandId {
                     Availability::Ready
                 } else {
                     Availability::Disabled("未选择片段")
+                }
+            }
+            CommandId::ConcatClips => {
+                if state.selection.clip_refs().len() >= 2 {
+                    Availability::Ready
+                } else {
+                    Availability::Disabled("至少选择两个片段")
+                }
+            }
+            CommandId::SeparateAudio => {
+                let separable = state.selection.clip_refs().iter().any(|clip_ref| {
+                    let Some(track) = state.timeline.track(clip_ref.track_id) else {
+                        return false;
+                    };
+                    if !track.is_video_like() || track.locked {
+                        return false;
+                    }
+                    let Some(clip) = track.clip(clip_ref.clip_id) else {
+                        return false;
+                    };
+                    clip.kind != crate::media::model::MediaKind::Image
+                        && clip.audio_enabled
+                        && clip
+                            .asset_id
+                            .and_then(|asset_id| state.media.find(asset_id))
+                            .map(|asset| asset.audio_codec.is_some())
+                            .unwrap_or(false)
+                });
+                if separable {
+                    Availability::Ready
+                } else {
+                    Availability::Disabled("所选片段没有可分离的音频")
                 }
             }
             CommandId::ZoomIn => {
@@ -302,8 +347,10 @@ pub fn menu_entries(menu: MenuId) -> &'static [MenuEntry] {
             Command(CopyClips),
             Command(PasteClips),
             Command(DuplicateClips),
+            Command(ConcatClips),
             Separator,
             Command(SplitClip),
+            Command(SeparateAudio),
             Command(DeleteClip),
             Separator,
             Command(FocusSearch),

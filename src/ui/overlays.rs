@@ -7,11 +7,15 @@ use crate::core::commands::{menu_entries, Availability, CommandId, MenuEntry, Me
 use crate::core::icons::{icon, Icon};
 use crate::core::state::AppState;
 use crate::core::theme::{metrics, radius, weight, Theme, FONT_MONO};
-use crate::project::model::{FPS_PRESETS, RESOLUTION_PRESETS};
+use crate::engine::export::{ExportStage, BITRATE_PRESETS, FPS_PRESETS, RESOLUTION_PRESETS};
+use crate::project::model::FPS_PRESETS as PROJECT_FPS_PRESETS;
+use crate::project::model::RESOLUTION_PRESETS as PROJECT_RESOLUTION_PRESETS;
 use crate::ui::nav::MENU_WIDTH;
-use crate::ui::widgets::button::{icon_button, text_button, ButtonVariant};
+use crate::ui::widgets::button::{icon_button, small_button, text_button, ButtonVariant};
 use crate::ui::workbench::{ProjectForm, Workbench};
 use crate::utils::clock::format_timestamp;
+use crate::utils::format::format_bytes;
+use crate::utils::timecode::format_clock;
 
 /// 浮层提示类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +61,7 @@ pub enum Modal {
     RecentProjects,
     NewProject,
     ProjectSettings,
+    Export,
 }
 
 /// 项目表单的用途：新建或修改当前项目。
@@ -263,6 +268,7 @@ pub fn modal_view(
         Modal::RecentProjects => "最近打开的项目",
         Modal::NewProject => "新建项目",
         Modal::ProjectSettings => "项目设置",
+        Modal::Export => "导出视频",
     };
 
     let mut card = div()
@@ -329,9 +335,10 @@ pub fn modal_view(
                 cx,
             ))
         }
+        Modal::Export => card = card.child(export_body(state, theme, cx)),
     }
 
-    // 表单类模态使用「取消 / 确认」，其余为单个关闭按钮
+    // 表单类模态使用「取消 / 确认」，导出面板自带操作按钮，其余为单个关闭按钮
     if matches!(modal, Modal::NewProject | Modal::ProjectSettings) {
         let mode = if modal == Modal::NewProject {
             ProjectFormMode::Create
@@ -374,6 +381,8 @@ pub fn modal_view(
                     })),
                 ),
         );
+    } else if modal == Modal::Export {
+        // 导出面板的按钮在内容区，随任务状态变化。
     } else {
         card = card.child(div().flex().justify_end().child(
             text_button("modal-ok", theme, "关闭", None, ButtonVariant::Ghost, true).on_click(
@@ -523,7 +532,7 @@ fn project_form_body(
         .child(div().flex_1().child(form.name.clone()));
 
     let mut resolution_chips = div().flex().flex_wrap().gap(px(6.0));
-    for (width, height, label) in RESOLUTION_PRESETS {
+    for (width, height, label) in PROJECT_RESOLUTION_PRESETS {
         let active = form.width == width && form.height == height;
         resolution_chips = resolution_chips.child(preset_chip(
             SharedString::from(format!("preset-{width}x{height}")),
@@ -537,7 +546,7 @@ fn project_form_body(
     }
 
     let mut fps_chips = div().flex().flex_wrap().gap(px(6.0));
-    for fps in FPS_PRESETS {
+    for fps in PROJECT_FPS_PRESETS {
         let active = (form.fps - fps).abs() < 0.01;
         fps_chips = fps_chips.child(preset_chip(
             SharedString::from(format!("fps-{fps}")),
@@ -836,6 +845,564 @@ fn info_row(theme: &Theme, label: &str, value: &str) -> Div {
                 .text_size(px(12.0))
                 .text_color(theme.text_primary)
                 .child(value.to_string()),
+        )
+}
+
+/// 导出面板：未开始时显示参数，运行中 / 结束后显示进度与校验结果。
+fn export_body(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
+    let export = &state.export;
+    if export.is_running() || export.report.is_some() || export.is_finished() {
+        export_progress_body(state, theme, cx)
+    } else {
+        export_settings_body(state, theme, cx)
+    }
+}
+
+fn export_settings_body(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
+    let export = &state.export;
+    let settings = &export.settings;
+    let duration = state.timeline.content_duration_ms();
+    let clip_count: usize = state
+        .timeline
+        .tracks
+        .iter()
+        .map(|track| track.clips.len())
+        .sum();
+
+    let summary = div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child(format!(
+                    "时间线 {} · {clip_count} 个片段 · 预览与导出使用同一套入点 / 位置数据",
+                    format_clock(duration)
+                )),
+        )
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(theme.text_disabled)
+                .child(format!(
+                    "{} · {} · {} kbps · 预计 {}",
+                    settings.resolution_label(),
+                    crate::utils::format::format_fps(settings.fps),
+                    settings.bitrate_kbps,
+                    format_bytes(settings.estimated_size_bytes(duration))
+                )),
+        );
+
+    let portrait = settings.height > settings.width;
+    let mut resolution_chips = div().flex().flex_wrap().gap(px(6.0));
+    for short_edge in RESOLUTION_PRESETS {
+        let (width, height) = crate::engine::export::preset_dims(short_edge, portrait);
+        let active = settings.width.min(settings.height) == short_edge;
+        resolution_chips = resolution_chips.child(preset_chip(
+            SharedString::from(format!("export-res-{short_edge}")),
+            &format!("{short_edge}p · {width} × {height}"),
+            active,
+            theme,
+            cx.listener(move |this, _event, _window, cx| {
+                this.set_export_resolution(short_edge, cx);
+            }),
+        ));
+    }
+
+    let mut fps_chips = div().flex().flex_wrap().gap(px(6.0));
+    for fps in FPS_PRESETS {
+        let active = (settings.fps - fps).abs() < 0.01;
+        fps_chips = fps_chips.child(preset_chip(
+            SharedString::from(format!("export-fps-{fps}")),
+            &format!("{fps:.0} fps"),
+            active,
+            theme,
+            cx.listener(move |this, _event, _window, cx| {
+                this.set_export_fps(fps, cx);
+            }),
+        ));
+    }
+
+    let mut bitrate_chips = div().flex().flex_wrap().gap(px(6.0));
+    for (kbps, label) in BITRATE_PRESETS {
+        let active = settings.bitrate_kbps == kbps;
+        bitrate_chips = bitrate_chips.child(preset_chip(
+            SharedString::from(format!("export-bitrate-{kbps}")),
+            label,
+            active,
+            theme,
+            cx.listener(move |this, _event, _window, cx| {
+                this.set_export_bitrate(kbps, cx);
+            }),
+        ));
+    }
+
+    let (encoder_text, hardware_ready) = export_encoder_hint(state);
+    let encoder_row = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(icon(
+            Icon::Video,
+            13.0,
+            if hardware_ready {
+                theme.success
+            } else {
+                theme.text_secondary
+            },
+        ))
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(11.0))
+                .text_color(theme.text_secondary)
+                .child(encoder_text),
+        );
+
+    let output_text = export
+        .output
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_else(|| "未选择输出位置".to_string());
+    let output_exists = export
+        .output
+        .as_ref()
+        .map(|path| path.exists())
+        .unwrap_or(false);
+
+    let output_row = div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(theme.text_primary)
+                .child(output_text),
+        )
+        .child(
+            small_button("export-browse", theme, "选择…", Some(Icon::Folder), true).on_click(
+                cx.listener(|this, _event, _window, cx| {
+                    this.pick_export_output(cx);
+                }),
+            ),
+        );
+
+    let mut body = div().flex().flex_col().gap(px(10.0)).child(summary);
+
+    // 提前按导出语义构建渲染计划：能发现素材缺失 / 占位素材等问题，
+    // 也能把画面层与混音规模如实展示出来。
+    match crate::engine::render_plan::build(&state.project.settings, &state.media, &state.timeline)
+    {
+        Ok(plan) => {
+            let layers = plan
+                .layers
+                .iter()
+                .map(|layer| format!("{}({})", layer.track_name, layer.clips.len()))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            body = body.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme.text_disabled)
+                    .child(format!(
+                        "画面层（底 → 顶）：{layers} · 混合音频 {} 段 · 总时长 {}",
+                        plan.audio.len(),
+                        format_clock(plan.duration_ms)
+                    )),
+            );
+        }
+        Err(error) => {
+            body = body.child(status_row(
+                theme,
+                &format!("当前时间线无法导出：{error}"),
+                theme.warning,
+            ));
+        }
+    }
+
+    body = body
+        .child(form_section(theme, "分辨率", resolution_chips))
+        .child(form_section(theme, "帧率", fps_chips))
+        .child(form_section(theme, "视频码率（H.264）", bitrate_chips))
+        .child(form_section(theme, "编码器", encoder_row))
+        .child(form_section(theme, "输出位置", output_row));
+
+    // 不可用的硬件编码器附上真实原因，便于排查驱动 / 显卡问题。
+    if let Some(probes) = &export.probes {
+        let failed: Vec<String> = probes
+            .iter()
+            .filter(|probe| !probe.usable && probe.encoder.is_hardware())
+            .map(|probe| format!("{}：{}", probe.encoder.label(), probe.detail))
+            .collect();
+        if !failed.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme.text_disabled)
+                    .child(failed.join(" · ")),
+            );
+        }
+    }
+
+    if output_exists {
+        body = body.child(status_row(
+            theme,
+            if export.overwrite_armed {
+                "文件已存在：再次点击「确认覆盖并导出」将替换该文件"
+            } else {
+                "输出文件已存在，开始导出前需要确认覆盖"
+            },
+            theme.warning,
+        ));
+    }
+    if let Some(error) = &export.error {
+        body = body.child(status_row(theme, error, theme.warning));
+    }
+    if state.ffmpeg.is_none() {
+        body = body.child(status_row(
+            theme,
+            "未检测到 ffmpeg：请把 ffmpeg.exe 放入 PATH 或程序目录",
+            theme.danger,
+        ));
+    }
+
+    let can_start = state.ffmpeg.is_some() && export.output.is_some();
+    let start_label = if output_exists && !export.overwrite_armed {
+        "确认覆盖并导出"
+    } else {
+        "开始导出"
+    };
+
+    let mut start_button = text_button(
+        "export-start",
+        theme,
+        start_label,
+        Some(Icon::Export),
+        ButtonVariant::Primary,
+        can_start,
+    );
+    if can_start {
+        start_button = start_button.on_click(cx.listener(|this, _event, _window, cx| {
+            this.start_export(cx);
+        }));
+    }
+
+    body.child(
+        div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                text_button(
+                    "export-cancel",
+                    theme,
+                    "取消",
+                    None,
+                    ButtonVariant::Ghost,
+                    true,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.close_modal(cx);
+                })),
+            )
+            .child(start_button),
+    )
+}
+
+fn export_progress_body(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
+    let export = &state.export;
+    let progress = &export.progress;
+    let report = export.report.as_ref();
+    let running = export.is_running();
+    let fraction = progress.fraction();
+    let percent = (fraction * 100.0).round() as i32;
+
+    let bar_color = match progress.stage {
+        ExportStage::Failed => theme.danger,
+        ExportStage::Cancelled => theme.text_disabled,
+        ExportStage::Completed => theme.success,
+        _ => theme.accent,
+    };
+
+    let stage_text = match progress.encoder {
+        Some(encoder) if progress.stage == ExportStage::Encoding => {
+            format!("{} · {}", progress.stage.label(), encoder.label())
+        }
+        _ => progress.stage.label().to_string(),
+    };
+
+    let bar = div()
+        .w_full()
+        .h(px(6.0))
+        .rounded(px(3.0))
+        .bg(theme.bg_panel_2)
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(px(520.0 * fraction))
+                .rounded(px(3.0))
+                .bg(bar_color),
+        );
+
+    let stats = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .font_family(FONT_MONO)
+        .text_size(px(11.0))
+        .text_color(theme.text_secondary)
+        .child(format!(
+            "已处理 {} / {}",
+            format_clock(progress.processed_ms),
+            format_clock(progress.total_ms)
+        ))
+        .child(format!("{percent}%"));
+
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(weight::MEDIUM)
+                        .text_color(if progress.stage == ExportStage::Failed {
+                            theme.danger
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(stage_text),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.0))
+                        .text_color(theme.text_disabled)
+                        .child(if progress.speed > 0.0 {
+                            format!("{:.2}x · {:.1} fps", progress.speed, progress.fps)
+                        } else if progress.frame > 0 {
+                            format!("{} 帧", progress.frame)
+                        } else {
+                            String::new()
+                        }),
+                ),
+        )
+        .child(bar)
+        .child(stats);
+
+    if !progress.message.is_empty() {
+        body = body.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.text_secondary)
+                .child(progress.message.clone()),
+        );
+    }
+    if let Some(error) = &export.error {
+        body = body.child(status_row(theme, error, theme.danger));
+    }
+
+    if let Some(report) = report {
+        body = body
+            .child(divider(theme))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(weight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child("导出结果"),
+            )
+            .child(info_row(
+                theme,
+                "输出文件",
+                &report.output.to_string_lossy(),
+            ))
+            .child(info_row(theme, "编码器", report.encoder.label()))
+            .child(info_row(
+                theme,
+                "时间线时长",
+                &format_clock(report.duration_ms),
+            ))
+            .child(info_row(theme, "文件大小", &format_bytes(report.file_size)))
+            .child(info_row(
+                theme,
+                "耗时",
+                &format!("{:.1} 秒", report.elapsed_ms as f64 / 1000.0),
+            ));
+
+        if let Some(reason) = &report.fallback_reason {
+            body = body.child(status_row(theme, reason, theme.warning));
+        }
+
+        body = body.child(
+            div().flex().flex_col().gap(px(2.0)).child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(weight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child(if report.verify.verified {
+                        "FFprobe 校验"
+                    } else {
+                        "FFprobe 校验（未执行）"
+                    }),
+            ),
+        );
+
+        let mut items = div().flex().flex_col().gap(px(2.0));
+        for item in &report.verify.items {
+            items = items.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.0))
+                    .child(icon(
+                        if item.ok { Icon::Check } else { Icon::Close },
+                        12.0,
+                        if item.ok { theme.success } else { theme.danger },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_secondary)
+                            .child(format!("{}：{}", item.label, item.detail)),
+                    ),
+            );
+        }
+        body = body.child(items);
+
+        if !report.verify.verified {
+            body = body.child(status_row(
+                theme,
+                "未检测到 ffprobe，未能校验输出文件；建议安装 ffprobe 后重新导出",
+                theme.warning,
+            ));
+        }
+        if !report.warnings.is_empty() {
+            body = body.child(status_row(
+                theme,
+                &format!("{}（共 {} 条）", report.warnings[0], report.warnings.len()),
+                theme.warning,
+            ));
+        }
+    }
+
+    let mut actions = div().flex().justify_end().gap(px(8.0));
+    if running {
+        actions = actions.child(
+            text_button(
+                "export-cancel-run",
+                theme,
+                "取消导出",
+                None,
+                ButtonVariant::Ghost,
+                true,
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.cancel_export(cx);
+            })),
+        );
+    } else {
+        actions = actions.child(
+            text_button(
+                "export-again",
+                theme,
+                "再次导出",
+                None,
+                ButtonVariant::Primary,
+                true,
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.reset_export_panel(cx);
+            })),
+        );
+    }
+    actions = actions.child(
+        text_button(
+            "export-close",
+            theme,
+            "关闭",
+            None,
+            ButtonVariant::Ghost,
+            true,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.close_modal(cx);
+        })),
+    );
+    body.child(actions)
+}
+
+/// 编码器提示与「是否有硬件编码可用」。
+fn export_encoder_hint(state: &AppState) -> (String, bool) {
+    let export = &state.export;
+    if state.ffmpeg.is_none() {
+        return ("未检测到 ffmpeg，无法导出".to_string(), false);
+    }
+    if export.probing {
+        return ("正在检测硬件编码能力（真实编码验证）…".to_string(), false);
+    }
+    let Some(probes) = &export.probes else {
+        return ("待检测".to_string(), false);
+    };
+
+    let hardware: Vec<&str> = probes
+        .iter()
+        .filter(|probe| probe.usable && probe.encoder.is_hardware())
+        .map(|probe| probe.encoder.label())
+        .collect();
+    let software = probes
+        .iter()
+        .any(|probe| probe.usable && !probe.encoder.is_hardware());
+
+    if !software {
+        return ("没有可用的 H.264 编码器，无法导出".to_string(), false);
+    }
+    if hardware.is_empty() {
+        return (
+            "libx264（未检测到可用的硬件编码器，将使用软件编码）".to_string(),
+            false,
+        );
+    }
+    (
+        format!(
+            "优先使用 {}；初始化失败自动回退 libx264",
+            hardware.join(" / ")
+        ),
+        true,
+    )
+}
+
+/// 一行状态提示（警告 / 错误）。
+fn status_row(theme: &Theme, text: &str, color: gpui::Rgba) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(6.0))
+        .p(px(8.0))
+        .rounded(px(radius::CONTROL))
+        .bg(theme.bg_input)
+        .child(icon(Icon::Warning, 12.0, color))
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(11.0))
+                .text_color(theme.text_secondary)
+                .child(text.to_string()),
         )
 }
 

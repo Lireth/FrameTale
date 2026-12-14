@@ -12,8 +12,12 @@ use uuid::Uuid;
 
 use crate::core::history::{History, Snapshot};
 use crate::engine::decoder::{self, DecoderService, FrameKey};
+use crate::engine::export::hardware::EncoderProbe;
+use crate::engine::export::job::ExportJob;
+use crate::engine::export::{ExportProgress, ExportReport, ExportSettings};
 use crate::engine::probe::Ffprobe;
 use crate::engine::probe_cache::ProbeCache;
+use crate::engine::render_plan;
 use crate::engine::thumbnail::Ffmpeg;
 use crate::media::model::{MediaKind, MediaLibrary};
 use crate::project::model::Project;
@@ -144,6 +148,56 @@ pub struct PreviewTarget {
     pub cache_key: FrameKey,
 }
 
+/// 导出工作面状态（运行期，不写入项目文件）。
+pub struct ExportState {
+    pub settings: ExportSettings,
+    /// 输出路径；未选择时为 `None`。
+    pub output: Option<PathBuf>,
+    /// 是否已确认覆盖同名文件。
+    pub overwrite_armed: bool,
+    /// 编码器检测结果。
+    pub probes: Option<Vec<EncoderProbe>>,
+    pub probing: bool,
+    /// 最近一次进度快照。
+    pub progress: ExportProgress,
+    /// 正在运行的任务。
+    pub job: Option<ExportJob>,
+    /// 最近一次成功导出的结果（含校验报告）。
+    pub report: Option<ExportReport>,
+    /// 最近一次失败原因。
+    pub error: Option<String>,
+}
+
+impl Default for ExportState {
+    fn default() -> Self {
+        Self {
+            settings: ExportSettings::for_project(
+                &crate::project::model::ProjectSettings::default(),
+            ),
+            output: None,
+            overwrite_armed: false,
+            probes: None,
+            probing: false,
+            progress: ExportProgress::default(),
+            job: None,
+            report: None,
+            error: None,
+        }
+    }
+}
+
+impl ExportState {
+    /// 是否有任务正在运行。
+    pub fn is_running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// 是否已经结束（成功 / 失败 / 取消）。
+    pub fn is_finished(&self) -> bool {
+        self.progress.stage.is_terminal()
+    }
+}
+
 /// 全局应用状态。
 pub struct AppState {
     pub project: Project,
@@ -173,6 +227,8 @@ pub struct AppState {
     pub decoder: DecoderService,
     /// 预览播放状态。
     pub preview: PreviewState,
+    /// 导出工作面（设置、进度、任务句柄）。
+    pub export: ExportState,
 }
 
 impl AppState {
@@ -199,6 +255,7 @@ impl AppState {
             play_token: 0,
             decoder,
             preview: PreviewState::default(),
+            export: ExportState::default(),
         }
     }
 
@@ -266,27 +323,12 @@ impl AppState {
         self.timeline.content_duration_ms()
     }
 
-    /// 播放头所在位置的片段（用于预览信息展示）。
+    /// 播放头所在位置最上层的画面片段（用于预览信息展示）。
     ///
-    /// 优先返回主视频轨道上的片段，其次才是叠加层，符合预览画面的直觉。
-    /// 隐藏的轨道不参与预览。
+    /// 与导出共用 `render_plan` 的层级规则：轨道数组越靠前越在上层，
+    /// 隐藏轨道不参与画面。因此预览取到的片段就是导出时最上层的那一段。
     pub fn clip_at_playhead(&self) -> Option<(&Track, &Clip)> {
-        let playhead = self.timeline.playhead_ms;
-        let by_kind = |kind: crate::timeline::model::TrackKind| {
-            self.timeline.tracks.iter().find_map(|track| {
-                if track.kind != kind || track.hidden {
-                    return None;
-                }
-                track
-                    .clips
-                    .iter()
-                    .find(|clip| clip.start_ms <= playhead && clip.end_ms() > playhead)
-                    .map(|clip| (track, clip))
-            })
-        };
-
-        by_kind(crate::timeline::model::TrackKind::Video)
-            .or_else(|| by_kind(crate::timeline::model::TrackKind::Overlay))
+        render_plan::top_visual_clip(&self.timeline, &self.media, self.timeline.playhead_ms)
     }
 
     /// 计算播放头处应当显示的预览目标。
@@ -323,7 +365,7 @@ impl AppState {
         let mut source_ms = if is_image {
             0
         } else {
-            (clip.source_in_ms + (self.timeline.playhead_ms - clip.start_ms)).max(0)
+            render_plan::source_time_at(clip, self.timeline.playhead_ms)
         };
         // 片段尾部正好贴在素材结尾时，播放头可能落在「最后一个帧之后」，
         // 这里夹到素材末尾前 1ms，保证请求的帧真实存在（否则 ffmpeg 会输出 0 帧）。
