@@ -31,6 +31,58 @@ pub fn render(state: &AppState, theme: &Theme) -> Div {
         theme.warning
     };
 
+    // 缩略图缓存状态：后台任务数与已缓存素材数
+    let thumbnail_total = state.media.assets.len();
+    let thumbnail_cached = state.media.thumbnail_count();
+    let (cache_text, cache_color) = if state.thumbnail_pending > 0 {
+        (
+            format!("缩略图生成中 · 剩余 {} 项", state.thumbnail_pending),
+            theme.warning,
+        )
+    } else if thumbnail_cached > 0 {
+        (
+            format!("缩略图缓存 {thumbnail_cached}/{thumbnail_total}"),
+            theme.success,
+        )
+    } else if state.ffmpeg.is_some() {
+        ("缩略图缓存待生成".to_string(), theme.text_disabled)
+    } else {
+        ("未检测到 ffmpeg（无缩略图）".to_string(), theme.warning)
+    };
+
+    let missing = state.media.missing_count();
+    let mut middle = div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(cache_color))
+                .child(div().text_color(theme.text_secondary).child(cache_text)),
+        )
+        .child(div().w(px(1.0)).h(px(10.0)).bg(theme.border))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(ffprobe_color))
+                .child(div().text_color(theme.text_secondary).child(ffprobe_text)),
+        );
+
+    if missing > 0 {
+        middle = middle
+            .child(div().w(px(1.0)).h(px(10.0)).bg(theme.border))
+            .child(
+                div()
+                    .text_color(theme.warning)
+                    .child(format!("{missing} 个素材源文件缺失")),
+            );
+    }
+
     div()
         .h(px(metrics::STATUS_H))
         .w_full()
@@ -54,39 +106,7 @@ pub fn render(state: &AppState, theme: &Theme) -> Div {
                     state.project_title()
                 ))),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(theme.text_disabled),
-                        )
-                        .child(
-                            div()
-                                .text_color(theme.text_secondary)
-                                .child("缓存：未启用（渲染缓存待接入）"),
-                        ),
-                )
-                .child(div().w(px(1.0)).h(px(10.0)).bg(theme.border))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(ffprobe_color))
-                        .child(div().text_color(theme.text_secondary).child(ffprobe_text)),
-                ),
-        )
+        .child(middle)
         .child(
             div()
                 .flex()

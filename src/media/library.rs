@@ -1,7 +1,7 @@
 //! 媒体库面板：分类、搜索、导入入口、素材列表。
 
 use gpui::prelude::*;
-use gpui::{div, px, Div, Entity, InteractiveElement, Stateful};
+use gpui::{div, img, px, Div, Entity, InteractiveElement, ObjectFit, Stateful};
 
 use crate::core::icons::{icon, Icon};
 use crate::core::state::{AppState, Selection};
@@ -11,6 +11,7 @@ use crate::ui::widgets::button::small_button;
 use crate::ui::widgets::element_id;
 use crate::ui::widgets::text_field::TextField;
 use crate::ui::workbench::Workbench;
+use crate::utils::timecode::format_duration;
 
 /// 素材卡片宽度（两列布局）。
 const CARD_W: f32 = 124.0;
@@ -140,11 +141,37 @@ pub fn render(
     }
 
     let total = assets.len();
+    let missing = state.media.missing_count();
     let footer_text = if query.trim().is_empty() {
         format!("共 {total} 项素材")
     } else {
         format!("筛选出 {total} 项素材")
     };
+
+    let mut footer = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(11.0))
+        .child(div().text_color(theme.text_disabled).child(footer_text));
+
+    if missing > 0 {
+        footer = footer
+            .child(div().w(px(1.0)).h(px(9.0)).bg(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(icon(Icon::Warning, 10.0, theme.warning))
+                    .child(
+                        div()
+                            .text_color(theme.warning)
+                            .child(format!("{missing} 个文件缺失")),
+                    ),
+            );
+    }
 
     library
         .child(header)
@@ -152,13 +179,7 @@ pub fn render(
         .child(tabs)
         .child(div().h(px(1.0)).w_full().bg(theme.border).flex_shrink_0())
         .child(list)
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(11.0))
-                .text_color(theme.text_disabled)
-                .child(footer_text),
-        )
+        .child(footer)
 }
 
 fn asset_card(
@@ -172,6 +193,74 @@ fn asset_card(
     let hover_bg = theme.bg_panel_2;
     let name = asset.name.clone();
     let meta = asset.meta_line();
+
+    let mut thumb = div()
+        .relative()
+        .h(px(THUMB_H))
+        .w_full()
+        .rounded(px(radius::CLIP))
+        .overflow_hidden()
+        .bg(thumb_bg)
+        .flex()
+        .items_center()
+        .justify_center();
+
+    match asset.thumbnail.as_ref() {
+        Some(path) if path.is_file() => {
+            thumb = thumb.child(
+                img(path.clone())
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+
+            if asset.kind != MediaKind::Image {
+                if let Some(duration) = asset.duration_ms {
+                    thumb = thumb.child(
+                        div()
+                            .absolute()
+                            .bottom(px(3.0))
+                            .right(px(3.0))
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(radius::CLIP))
+                            .bg(gpui::rgba(0x0F1114CC))
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.0))
+                            .text_color(theme.text_primary)
+                            .child(format_duration(duration)),
+                    );
+                }
+            }
+        }
+        _ => {
+            thumb = thumb.child(icon(asset.kind.icon(), 18.0, theme.text_disabled));
+        }
+    }
+
+    if asset.missing {
+        thumb = thumb.child(
+            div()
+                .absolute()
+                .top(px(3.0))
+                .left(px(3.0))
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(radius::CLIP))
+                .bg(theme.warning)
+                .child(icon(Icon::Warning, 9.0, theme.text_inverse))
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .font_weight(weight::MEDIUM)
+                        .text_color(theme.text_inverse)
+                        .child("缺失"),
+                ),
+        );
+    }
 
     let mut card = div()
         .id(element_id("asset", asset_id))
@@ -197,21 +286,15 @@ fn asset_card(
         .on_click(cx.listener(move |this, _event, _window, cx| {
             this.select_asset(asset_id, cx);
         }))
-        .child(
-            div()
-                .h(px(THUMB_H))
-                .w_full()
-                .rounded(px(radius::CLIP))
-                .bg(thumb_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(asset.kind.icon(), 18.0, theme.text_disabled)),
-        )
+        .child(thumb)
         .child(
             div()
                 .text_size(px(12.0))
-                .text_color(theme.text_primary)
+                .text_color(if asset.missing {
+                    theme.text_secondary
+                } else {
+                    theme.text_primary
+                })
                 .truncate()
                 .child(name),
         )
@@ -219,9 +302,17 @@ fn asset_card(
             div()
                 .font_family(FONT_MONO)
                 .text_size(px(11.0))
-                .text_color(theme.text_secondary)
+                .text_color(if asset.missing {
+                    theme.warning
+                } else {
+                    theme.text_secondary
+                })
                 .truncate()
-                .child(meta),
+                .child(if asset.missing {
+                    "源文件缺失".to_string()
+                } else {
+                    meta
+                }),
         );
 
     if selected {

@@ -1,38 +1,53 @@
 //! 工作台根视图：组合各面板、分发命令、管理浮层与快捷键。
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{div, px, App, Context, Entity, FocusHandle, Focusable, Render, Window};
+use gpui::{div, px, App, Context, Entity, FocusHandle, Focusable, Render, Subscription, Window};
 use uuid::Uuid;
 
 use crate::core::actions;
 use crate::core::commands::{Availability, CommandId, MenuId};
+use crate::core::icons::Icon;
 use crate::core::state::{AppState, Selection};
 use crate::core::theme::{Theme, FONT_UI};
 use crate::engine::playback;
 use crate::engine::probe::Ffprobe;
+use crate::engine::thumbnail::Ffmpeg;
 use crate::media::library as media_library;
-use crate::project::model::Project;
-use crate::services::media_service::ImportOutcome;
-use crate::services::{media_service, project_service};
+use crate::project::model::{Project, ProjectSettings};
+use crate::services::media_service::{self, ImportOutcome, ThumbnailUpdate};
+use crate::services::project_service;
 use crate::timeline::view as timeline_view;
-use crate::ui::overlays::{self, Modal, Toast};
+use crate::ui::overlays::{self, Modal, ProjectFormMode, Toast};
 use crate::ui::widgets::text_field::TextField;
 use crate::ui::{inspector, nav, preview, status_bar};
 
 /// 是否使用自绘标题栏（false 时使用 Windows 原生标题栏）。
 pub const CUSTOM_TITLEBAR: bool = true;
 
+/// 新建 / 编辑项目表单的当前草稿。
+pub struct ProjectForm {
+    pub name: Entity<TextField>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+}
+
 /// 工作台根视图。
 pub struct Workbench {
     state: AppState,
     search: Entity<TextField>,
+    form: ProjectForm,
     open_menu: Option<(MenuId, f32)>,
     modal: Option<Modal>,
     toast: Option<Toast>,
     toast_token: u64,
     focus_handle: FocusHandle,
+    /// 输入框内容变化时驱动父视图重绘。
+    _search_watch: Subscription,
+    _form_watch: Subscription,
 }
 
 impl Workbench {
@@ -44,8 +59,26 @@ impl Workbench {
             None => tracing::warn!("未检测到 ffprobe，素材元数据将保持未知"),
         }
 
-        let state = AppState::new(Project::new("未命名项目"), ffprobe);
-        let search = cx.new(|cx| TextField::new("搜索素材", Some("Ctrl F".into()), cx));
+        let ffmpeg = Ffmpeg::detect();
+        match &ffmpeg {
+            Some(binary) => tracing::info!(path = %binary.path.display(), "已检测到 ffmpeg"),
+            None => tracing::warn!("未检测到 ffmpeg，缩略图将不可用"),
+        }
+
+        let state = AppState::new(Project::new("未命名项目"), ffprobe, ffmpeg);
+        let search = cx.new(|cx| {
+            TextField::new("搜索素材", Some("Ctrl F".into()), cx)
+                .with_id("media-search")
+                .with_icon(Icon::Search)
+        });
+        let name = cx.new(|cx| {
+            TextField::new("项目名称", None, cx)
+                .with_id("project-name")
+                .with_icon(Icon::Folder)
+        });
+
+        let search_watch = cx.observe(&search, |_, _, cx| cx.notify());
+        let form_watch = cx.observe(&name, |_, _, cx| cx.notify());
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -53,19 +86,56 @@ impl Workbench {
         let mut workbench = Self {
             state,
             search,
+            form: ProjectForm {
+                name,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+            },
             open_menu: None,
             modal: None,
             toast: None,
             toast_token: 0,
             focus_handle,
+            _search_watch: search_watch,
+            _form_watch: form_watch,
         };
 
-        // 开发预览：`cargo run -- --sample` 直接载入示例项目
-        if std::env::args().any(|arg| arg == "--sample") {
-            project_service::load_sample_project(&mut workbench.state);
+        workbench.apply_launch_args(cx);
+        workbench
+    }
+
+    /// 处理启动参数：`--sample` / `--open <项目>` / `--import <文件…>`。
+    fn apply_launch_args(&mut self, cx: &mut Context<Self>) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+
+        if args.iter().any(|arg| arg == "--sample") {
+            project_service::load_sample_project(&mut self.state);
         }
 
-        workbench
+        if let Some(index) = args.iter().position(|arg| arg == "--open") {
+            if let Some(path) = args.get(index + 1) {
+                match project_service::open_into(&mut self.state, PathBuf::from(path)) {
+                    Ok(()) => {
+                        tracing::info!(path, "启动时已打开项目");
+                        self.schedule_thumbnails(cx);
+                    }
+                    Err(error) => tracing::error!(error = %error, "启动时打开项目失败"),
+                }
+            }
+        }
+
+        if let Some(index) = args.iter().position(|arg| arg == "--import") {
+            let paths: Vec<PathBuf> = args
+                .iter()
+                .skip(index + 1)
+                .take_while(|arg| !arg.starts_with("--"))
+                .map(PathBuf::from)
+                .collect();
+            if !paths.is_empty() {
+                self.import_paths(paths, cx);
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -94,15 +164,14 @@ impl Workbench {
 
         match command {
             CommandId::NewProject => {
-                project_service::new_project(&mut self.state);
-                self.show_toast(
-                    Toast::info("已新建项目", "未命名项目 · 1920×1080 · 30 fps"),
-                    cx,
-                );
+                self.open_project_form(ProjectFormMode::Create, cx);
             }
             CommandId::OpenProject => {
                 self.pick_and_open_project(cx);
                 return;
+            }
+            CommandId::RecentProjects => {
+                self.modal = Some(Modal::RecentProjects);
             }
             CommandId::LoadSampleProject => {
                 project_service::load_sample_project(&mut self.state);
@@ -143,7 +212,9 @@ impl Workbench {
             CommandId::DeleteClip => {
                 self.delete_selected_clip(cx);
             }
-            CommandId::ProjectSettings => {}
+            CommandId::ProjectSettings => {
+                self.open_project_form(ProjectFormMode::Edit, cx);
+            }
             CommandId::ProjectInfo => {
                 self.modal = Some(Modal::ProjectInfo);
             }
@@ -227,10 +298,13 @@ impl Workbench {
 
             this.update(cx, |this, cx| {
                 match project_service::open_into(&mut this.state, path.clone()) {
-                    Ok(()) => this.show_toast(
-                        Toast::info("已打开项目", path.to_string_lossy().to_string()),
-                        cx,
-                    ),
+                    Ok(()) => {
+                        this.show_toast(
+                            Toast::info("已打开项目", path.to_string_lossy().to_string()),
+                            cx,
+                        );
+                        this.schedule_thumbnails(cx);
+                    }
                     Err(error) => this.show_toast(Toast::warning("打开失败", error), cx),
                 }
                 cx.notify();
@@ -240,8 +314,128 @@ impl Workbench {
         .detach();
     }
 
+    // ------------------------------------------------------------------
+    // 项目表单（新建 / 设置）
+    // ------------------------------------------------------------------
+
+    fn open_project_form(&mut self, mode: ProjectFormMode, cx: &mut Context<Self>) {
+        self.form.width = self.state.project.settings.width;
+        self.form.height = self.state.project.settings.height;
+        self.form.fps = self.state.project.settings.fps;
+
+        let name = self.state.project.name.clone();
+        self.form
+            .name
+            .update(cx, |field, cx| field.set_text(name, cx));
+
+        self.modal = Some(match mode {
+            ProjectFormMode::Create => Modal::NewProject,
+            ProjectFormMode::Edit => Modal::ProjectSettings,
+        });
+        cx.notify();
+    }
+
+    /// 选择分辨率预设。
+    pub fn set_project_resolution(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
+        self.form.width = width;
+        self.form.height = height;
+        cx.notify();
+    }
+
+    /// 选择帧率预设。
+    pub fn set_project_fps(&mut self, fps: f64, cx: &mut Context<Self>) {
+        self.form.fps = fps;
+        cx.notify();
+    }
+
+    /// 提交项目表单。
+    pub fn submit_project_form(&mut self, mode: ProjectFormMode, cx: &mut Context<Self>) {
+        let name = self.form.name.read(cx).text().to_string();
+        let settings = ProjectSettings {
+            width: self.form.width,
+            height: self.form.height,
+            fps: self.form.fps,
+            sample_rate: self.state.project.settings.sample_rate,
+            channels: self.state.project.settings.channels,
+        };
+
+        match mode {
+            ProjectFormMode::Create => {
+                if let Err(error) = project_service::validate_settings(
+                    settings.width,
+                    settings.height,
+                    settings.fps,
+                ) {
+                    self.show_toast(Toast::warning("无法新建项目", error), cx);
+                    return;
+                }
+
+                project_service::new_project_with(&mut self.state, &name, settings);
+                self.modal = None;
+                self.form.width = self.state.project.settings.width;
+                self.form.height = self.state.project.settings.height;
+                self.form.fps = self.state.project.settings.fps;
+                self.show_toast(
+                    Toast::info(
+                        "已新建项目",
+                        format!(
+                            "{} · {} × {} · {:.0} fps",
+                            self.state.project.name,
+                            self.state.project.settings.width,
+                            self.state.project.settings.height,
+                            self.state.project.settings.fps
+                        ),
+                    ),
+                    cx,
+                );
+            }
+            ProjectFormMode::Edit => {
+                match project_service::apply_settings(&mut self.state, &name, settings) {
+                    Ok(()) => {
+                        self.modal = None;
+                        self.show_toast(
+                            Toast::info(
+                                "已更新项目设置",
+                                format!(
+                                    "{} · {} × {} · {:.0} fps",
+                                    self.state.project.name,
+                                    self.state.project.settings.width,
+                                    self.state.project.settings.height,
+                                    self.state.project.settings.fps
+                                ),
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => self.show_toast(Toast::warning("设置未生效", error), cx),
+                }
+            }
+        }
+
+        cx.notify();
+    }
+
+    /// 从最近打开列表中打开项目。
+    pub fn open_recent_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match project_service::open_into(&mut self.state, path.clone()) {
+            Ok(()) => {
+                self.modal = None;
+                self.show_toast(
+                    Toast::info("已打开项目", path.to_string_lossy().to_string()),
+                    cx,
+                );
+                self.schedule_thumbnails(cx);
+            }
+            Err(error) => self.show_toast(Toast::warning("打开失败", error), cx),
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // 媒体导入
+    // ------------------------------------------------------------------
+
     fn start_import(&mut self, cx: &mut Context<Self>) {
-        let ffprobe = self.state.ffprobe.clone();
         let executor = cx.background_executor().clone();
 
         cx.spawn(async move |this, cx| {
@@ -253,8 +447,26 @@ impl Workbench {
                 return;
             }
 
+            this.update(cx, |this, cx| {
+                this.import_paths(paths, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 在后台导入一批路径（探测 + 去重 + 缓存）。
+    fn import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let ffprobe = self.state.ffprobe.clone();
+        let cache = self.state.probe_cache.clone();
+        let existing = self.state.media.source_keys();
+        let executor = cx.background_executor().clone();
+
+        cx.spawn(async move |this, cx| {
             let outcome = executor
-                .spawn(async move { media_service::import_paths_async(paths, ffprobe).await })
+                .spawn(async move {
+                    media_service::import_paths_async(paths, ffprobe, cache, existing).await
+                })
                 .await;
 
             this.update(cx, |this, cx| {
@@ -288,12 +500,26 @@ impl Workbench {
                     outcome.errors[0]
                 )
             };
-            self.show_toast(Toast::warning("部分文件未导入", detail), cx);
+            let title = if imported > 0 {
+                "部分文件未导入"
+            } else {
+                "导入失败"
+            };
+            self.show_toast(Toast::warning(title, detail), cx);
         } else if imported > 0 {
+            let mut detail = "可在媒体库中查看与搜索".to_string();
+            if !outcome.duplicates.is_empty() {
+                detail = format!("{}；{} 个重复文件已跳过", detail, outcome.duplicates.len());
+            }
+            if outcome.cache_hits > 0 {
+                detail = format!("{detail}；{} 项元数据来自缓存", outcome.cache_hits);
+            }
+            self.show_toast(Toast::info(format!("已导入 {imported} 个素材"), detail), cx);
+        } else if !outcome.duplicates.is_empty() {
             self.show_toast(
-                Toast::info(
-                    format!("已导入 {imported} 个素材"),
-                    "可在媒体库中查看与搜索",
+                Toast::warning(
+                    "未导入新素材",
+                    format!("{} 个文件已在媒体库中", outcome.duplicates.len()),
                 ),
                 cx,
             );
@@ -301,6 +527,66 @@ impl Workbench {
             self.show_toast(Toast::warning("未导入任何文件", "已取消选择"), cx);
         }
 
+        if imported > 0 {
+            self.schedule_thumbnails(cx);
+        }
+
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // 缩略图
+    // ------------------------------------------------------------------
+
+    /// 为缺少缩略图的素材安排后台生成任务。
+    fn schedule_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let jobs = media_service::plan_thumbnails(&self.state.media.assets);
+        if jobs.is_empty() {
+            return;
+        }
+
+        self.state.thumbnail_pending = jobs.len();
+        let ffmpeg = self.state.ffmpeg.clone();
+
+        cx.spawn(async move |this, cx| {
+            let updates = media_service::generate_thumbnails_async(jobs, ffmpeg).await;
+            this.update(cx, |this, cx| this.apply_thumbnails(updates, cx))
+                .ok();
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    fn apply_thumbnails(&mut self, updates: Vec<ThumbnailUpdate>, cx: &mut Context<Self>) {
+        let mut applied = 0;
+        for update in &updates {
+            if let Some(error) = &update.error {
+                tracing::debug!(error = %error, "缩略图生成失败");
+                continue;
+            }
+
+            let Some(asset) = self
+                .state
+                .media
+                .assets
+                .iter_mut()
+                .find(|asset| asset.id == update.asset_id)
+            else {
+                continue;
+            };
+            if let Some(thumbnail) = update.thumbnail.clone() {
+                asset.thumbnail = Some(thumbnail);
+                applied += 1;
+            }
+        }
+
+        self.state.thumbnail_pending = self.state.thumbnail_pending.saturating_sub(updates.len());
+
+        if applied > 0 {
+            tracing::info!(applied, "缩略图生成完成");
+        }
+        // 即使全部失败也要重绘：待处理计数与状态栏需要更新
         cx.notify();
     }
 
@@ -666,7 +952,13 @@ impl Render for Workbench {
         }
 
         if let Some(modal) = self.modal {
-            root = root.child(overlays::modal_view(modal, &self.state, &theme, cx));
+            root = root.child(overlays::modal_view(
+                modal,
+                &self.state,
+                &self.form,
+                &theme,
+                cx,
+            ));
         }
 
         if let Some(toast) = self.toast.clone() {

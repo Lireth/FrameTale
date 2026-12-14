@@ -48,6 +48,7 @@ impl MenuId {
 pub enum CommandId {
     NewProject,
     OpenProject,
+    RecentProjects,
     LoadSampleProject,
     SaveProject,
     SaveProjectAs,
@@ -101,8 +102,9 @@ impl CommandId {
     /// 命令显示名。
     pub fn label(self) -> &'static str {
         match self {
-            CommandId::NewProject => "新建项目",
+            CommandId::NewProject => "新建项目…",
             CommandId::OpenProject => "打开项目…",
+            CommandId::RecentProjects => "最近打开…",
             CommandId::LoadSampleProject => "载入示例项目",
             CommandId::SaveProject => "保存项目",
             CommandId::SaveProjectAs => "另存为…",
@@ -154,19 +156,15 @@ impl CommandId {
     /// 计算当前可用性。
     pub fn availability(self, state: &AppState) -> Availability {
         match self {
-            CommandId::NewProject => {
-                if state.dirty {
-                    Availability::Disabled("当前项目有未保存的更改")
-                } else {
-                    Availability::Ready
-                }
-            }
-            CommandId::OpenProject
+            CommandId::NewProject
+            | CommandId::OpenProject
+            | CommandId::RecentProjects
             | CommandId::LoadSampleProject
             | CommandId::SaveProject
             | CommandId::SaveProjectAs
             | CommandId::ImportMedia
             | CommandId::FocusSearch
+            | CommandId::ProjectSettings
             | CommandId::ProjectInfo
             | CommandId::Shortcuts
             | CommandId::About
@@ -197,9 +195,6 @@ impl CommandId {
                 Some(_) => Availability::Ready,
                 None => Availability::Disabled("未选择片段"),
             },
-            CommandId::ProjectSettings => {
-                Availability::NotImplemented("项目参数编辑将在导出阶段接入")
-            }
             CommandId::ZoomIn => {
                 if state.timeline.can_zoom_in() {
                     Availability::Ready
@@ -241,6 +236,7 @@ pub fn menu_entries(menu: MenuId) -> &'static [MenuEntry] {
         MenuId::File => &[
             Command(NewProject),
             Command(OpenProject),
+            Command(RecentProjects),
             Command(LoadSampleProject),
             Separator,
             Command(SaveProject),

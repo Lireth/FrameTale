@@ -3,14 +3,18 @@
 //! 工作台的唯一数据源：项目、媒体库、时间线、选择、播放与历史。
 //! 所有面板只读取这里的数据，通过命令层修改。
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use uuid::Uuid;
 
 use crate::core::history::{History, Snapshot};
 use crate::engine::probe::Ffprobe;
+use crate::engine::probe_cache::ProbeCache;
+use crate::engine::thumbnail::Ffmpeg;
 use crate::media::model::MediaLibrary;
 use crate::project::model::Project;
+use crate::project::recent::RecentProjects;
 use crate::timeline::model::{Clip, Timeline, Track};
 use crate::utils::clock::now_ms;
 
@@ -68,15 +72,23 @@ pub struct AppState {
     pub history: History,
     pub panes: PanelVisibility,
     pub ffprobe: Option<Ffprobe>,
+    /// FFmpeg（用于生成缩略图），未检测到时为 `None`。
+    pub ffmpeg: Option<Ffmpeg>,
     pub started_at: Instant,
     pub last_saved_at_ms: Option<u64>,
+    /// 最近打开的项目（跨会话持久化）。
+    pub recent: RecentProjects,
+    /// FFprobe 结果缓存，后台导入线程与 UI 共享。
+    pub probe_cache: Arc<Mutex<ProbeCache>>,
+    /// 正在生成的缩略图数量（0 表示空闲）。
+    pub thumbnail_pending: usize,
     /// 播放循环令牌，用于保证同一时刻只有一条播放任务。
     pub play_token: u64,
 }
 
 impl AppState {
     /// 创建初始状态。
-    pub fn new(project: Project, ffprobe: Option<Ffprobe>) -> Self {
+    pub fn new(project: Project, ffprobe: Option<Ffprobe>, ffmpeg: Option<Ffmpeg>) -> Self {
         Self {
             project,
             media: MediaLibrary::new(),
@@ -87,8 +99,12 @@ impl AppState {
             history: History::new(64),
             panes: PanelVisibility::default(),
             ffprobe,
+            ffmpeg,
             started_at: Instant::now(),
             last_saved_at_ms: None,
+            recent: RecentProjects::load(),
+            probe_cache: Arc::new(Mutex::new(ProbeCache::load())),
+            thumbnail_pending: 0,
             play_token: 0,
         }
     }

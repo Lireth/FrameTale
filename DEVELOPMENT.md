@@ -22,13 +22,13 @@ app.rs           主题注入、快捷键注册、窗口创建
 │   ├─ commands  命令表、菜单定义、可用性判定
 │   ├─ state     AppState：项目 / 媒体 / 时间线 / 选择 / 播放 / 历史
 │   └─ history   快照式撤销重做
-├─ project       项目模型 + JSON 持久化
+├─ project       项目模型 + 版本化 JSON 持久化 + 最近打开列表
 ├─ media         素材模型 + 媒体库面板
 ├─ timeline      轨道 / 片段模型 + 时间线渲染
-├─ engine        FFprobe 探测、播放推进（纯函数）
-├─ services      项目与媒体的业务流程
+├─ engine        FFprobe 探测、FFmpeg 缩略图、探测缓存、播放推进（纯函数）
+├─ services      项目与媒体的业务流程（后台线程执行）
 ├─ ui            工作台与各面板视图
-└─ utils         时间码、格式化、时钟
+└─ utils         时间码、格式化、路径、时钟
 ```
 
 依赖方向：`ui → services / engine / core`，`services → project / media / engine`，模型层不依赖 UI。
@@ -103,50 +103,77 @@ cx.notify();                    // 请求重绘
 
 真实视频解码将在后续接入 `engine` 层，预览画布会从 `AppState::clip_at_playhead()` 取当前片段。
 
-## 7. 媒体导入
+## 7. 媒体导入与素材缓存
 
 `services/media_service.rs`：
 
 1. `pick_media_files()`：调用原生文件对话框（阻塞调用，运行在后台线程）；
-2. `import_paths()`：按扩展名判定素材类型，调用 ffprobe 获取时长 / 分辨率 / 帧率 / 编码 / 声道；
+2. `import_paths()`：按扩展名判定素材类型，去重后调用 ffprobe 获取时长 / 分辨率 / 帧率 / 编码 / 声道；
 3. 探测不到时仍会导入，但元数据留空并在 `MediaAsset::note` 记录真实原因（状态栏与属性面板会展示）。
 
-ffprobe 查找顺序：`FRAMETALE_FFPROBE` 环境变量 → 程序目录 → `程序目录/tools` → 当前目录 → `PATH`。
+支撑模块：
 
-## 8. 时间线渲染
+- `engine/probe.rs`：ffprobe 探测与 JSON 解析；静态图片（PNG / JPEG / WebP）按扩展名与 `format_name` 判定为图片，不会被误判为视频。
+- `engine/probe_cache.rs`：探测结果按「路径 + 大小 + 修改时间」缓存到 `%LOCALAPPDATA%\FrameTale\probe-cache.json`，文件未变化时不再启动 ffprobe。
+- `engine/thumbnail.rs`：ffmpeg 抽取缩略图（视频取 10% 处、图片直接缩放），缓存到 `%LOCALAPPDATA%\FrameTale\thumbnails\`，缓存键同样包含大小与修改时间。
+- 导入、探测、缩略图全部在后台线程池执行，UI 线程不做阻塞 I/O；完成后通过 `cx.update` 回写状态。
+
+去重与缺失：
+
+- 路径比较使用 `utils::paths::normalize_key`（统一分隔符 + 小写），Windows 大小写不敏感；
+- 打开项目时 `MediaLibrary::check_files` 重新检测源文件，缺失素材在卡片、属性面板与状态栏明确标注；
+- 缩略图是运行期派生数据，不写入项目 JSON。
+
+ffprobe 查找顺序：`FRAMETALE_FFPROBE` 环境变量 → 程序目录 → `程序目录/tools` → 当前目录 → `PATH`。
+ffmpeg 查找顺序相同，环境变量为 `FRAMETALE_FFMPEG`。
+
+## 8. 项目格式与保存
+
+- 统一扩展名 `.frametale`，文档顶层包含 `schema_version`、`project`、`media`、`timeline`；
+- `schema_version` 当前为 2，`persistence::migrate` 负责把旧版本升级到当前版本（v1 → v2 补齐素材文件状态字段），未来新增版本只需追加一个分支；
+- 保存流程：同目录临时文件 → `sync_all` → 尽力备份 `.bak` → 原子 `rename` 替换，失败时清理临时文件并如实返回错误；
+- 项目 JSON 只记录素材路径与元数据，不内嵌媒体二进制；`Project::path` 为运行期字段，不写入文件；
+- 最近打开列表保存在 `%APPDATA%\FrameTale\recent-projects.json`，最多 10 条，文件缺失的条目在界面中标注；
+- `project_service::autosave` 为自动保存预留接口（写入 `%LOCALAPPDATA%\FrameTale\autosave\<项目ID>.frametale`，不改动主文件）。
+
+## 9. 时间线渲染
 
 - 模型以毫秒计时，缩放只影响渲染换算：`ms_to_px` / `px_to_ms`。
 - 刻度步长随缩放切换（`tick_steps`），标尺刻度用 `canvas` 直接绘制四边形。
 - 片段为绝对定位元素，宽度由 `duration_ms * px_per_second` 计算。
 - 播放头贯穿刻度与全部轨道，是时间线上唯一的金色元素。
 
-## 9. 图标
+## 10. 图标
 
 图标为 16×16 单色 SVG，存放于 `assets/icons/`，通过 `include_bytes!` 内嵌，运行时：
 `svg().data(Icon::X.bytes()).text_color(color)`，由 GPUI 用给定颜色着色。
 新增图标：放入 `assets/icons/`，在 `core/icons.rs` 的 `Icon` 枚举与 `bytes()` 中各加一行。
 
-## 10. 开发命令
+## 11. 开发命令
 
 ```powershell
 cargo check --all-targets     # 类型检查
 cargo build                   # 构建
 cargo run                     # 运行
 cargo run -- --sample         # 运行并载入示例项目（界面预览用）
+cargo run -- --open <项目>     # 启动时打开指定 .frametale 项目
+cargo run -- --import <文件…>  # 启动时批量导入素材（路径可含中文）
 cargo test                    # 单元测试
 cargo clippy --all-targets    # 静态检查（可选）
 cargo fmt                     # 格式化
 ```
 
-单元测试覆盖：时间码格式化、时长与文件大小格式化、时间戳换算、撤销栈、时间线缩放与播放头夹取、媒体筛选、ffprobe JSON 解析、播放推进。
+单元测试覆盖：时间码格式化、时长与文件大小格式化、时间戳换算、撤销栈、时间线缩放与播放头夹取、媒体筛选、路径归一化、ffprobe JSON 解析（含图片判定）、探测缓存命中规则、缩略图缓存键、导入去重与失败处理、项目保存 / 加载与版本迁移、最近项目列表、播放推进。
 
-## 11. 依赖说明
+`FRAMETALE_ACCEPTANCE_MEDIA=<目录>` 时额外执行端到端验收测试：真实 ffprobe 探测一批媒体、ffmpeg 生成缩略图、保存项目后重新读取并校验。
+
+## 12. 依赖说明
 
 - `gpui` 与 `gpui_platform` 版本锁定在 `0.3.0`，`Cargo.lock` 已提交。
 - `gpui_platform::application()` 负责选择 Windows 平台后端，无需自行实现 `Platform`。
 - 若需升级 GPUI，先确认 `gpui_platform` 同步版本，再重新跑 `cargo check`。
 
-## 12. 下一步计划
+## 13. 下一步计划
 
 1. 接入解码：基于 FFmpeg 输出到 GPU 纹理，驱动预览画布；
 2. 编辑能力：片段拖拽 / 裁剪 / 分割、轨道增删、吸附；

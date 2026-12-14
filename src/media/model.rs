@@ -1,5 +1,6 @@
 //! 媒体素材数据模型。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,7 @@ use uuid::Uuid;
 
 use crate::core::icons::Icon;
 use crate::utils::format::{format_fps, format_resolution};
+use crate::utils::paths::normalize_key;
 use crate::utils::timecode::format_duration;
 
 /// 素材类型。
@@ -69,7 +71,16 @@ pub struct MediaAsset {
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
     pub file_size: u64,
+    /// 源文件修改时间（Unix 毫秒），与大小一起用于缓存校验。
+    #[serde(default)]
+    pub source_modified_ms: u64,
     pub imported_at_ms: u64,
+    /// 源文件是否缺失，打开项目或重新检查时更新。
+    #[serde(default)]
+    pub missing: bool,
+    /// 缩略图缓存路径（运行期派生，不写入项目 JSON）。
+    #[serde(skip)]
+    pub thumbnail: Option<PathBuf>,
     /// 元数据缺失或文件不存在时的说明，供 UI 真实展示。
     pub note: Option<String>,
 }
@@ -125,6 +136,23 @@ impl MediaAsset {
     /// 素材文件是否仍然存在。
     pub fn file_exists(&self) -> bool {
         self.path.is_file()
+    }
+
+    /// 刷新源文件缺失状态（占位素材没有路径，不算缺失）。
+    pub fn refresh_file_state(&mut self) {
+        if self.path.as_os_str().is_empty() {
+            self.missing = false;
+        } else {
+            self.missing = !self.path.is_file();
+        }
+    }
+
+    /// 是否已有可用的缩略图缓存。
+    pub fn has_thumbnail(&self) -> bool {
+        self.thumbnail
+            .as_ref()
+            .map(|path| path.is_file())
+            .unwrap_or(false)
     }
 }
 
@@ -223,6 +251,40 @@ impl MediaLibrary {
             .filter(|asset| filter.matches(asset.kind))
             .count()
     }
+
+    /// 已存在素材的源路径键集合，用于导入去重。
+    pub fn source_keys(&self) -> HashSet<String> {
+        self.assets
+            .iter()
+            .filter(|asset| !asset.path.as_os_str().is_empty())
+            .map(|asset| normalize_key(&asset.path))
+            .collect()
+    }
+
+    /// 重新检测所有素材的源文件，返回缺失数量。
+    pub fn check_files(&mut self) -> usize {
+        let mut missing = 0;
+        for asset in &mut self.assets {
+            asset.refresh_file_state();
+            if asset.missing {
+                missing += 1;
+            }
+        }
+        missing
+    }
+
+    /// 缺失源文件的素材数量。
+    pub fn missing_count(&self) -> usize {
+        self.assets.iter().filter(|asset| asset.missing).count()
+    }
+
+    /// 已有缩略图的素材数量。
+    pub fn thumbnail_count(&self) -> usize {
+        self.assets
+            .iter()
+            .filter(|asset| asset.has_thumbnail())
+            .count()
+    }
 }
 
 #[cfg(test)]
@@ -244,7 +306,10 @@ mod tests {
             sample_rate: Some(48_000),
             channels: Some(2),
             file_size: 1024,
+            source_modified_ms: 0,
             imported_at_ms: 0,
+            missing: false,
+            thumbnail: None,
             note: None,
         }
     }
@@ -278,5 +343,40 @@ mod tests {
         assert_eq!(MediaKind::from_extension("MP4"), Some(MediaKind::Video));
         assert_eq!(MediaKind::from_extension("png"), Some(MediaKind::Image));
         assert_eq!(MediaKind::from_extension("txt"), None);
+    }
+
+    #[test]
+    fn duplicate_source_is_detected() {
+        let mut library = MediaLibrary::new();
+        library.add_all([sample(r"D:\素材\海边日落.MP4", MediaKind::Video)]);
+
+        let keys = library.source_keys();
+        assert!(keys.contains(&normalize_key(std::path::Path::new("d:/素材/海边日落.mp4"))));
+        assert!(!keys.contains(&normalize_key(std::path::Path::new(
+            r"D:\素材\城市航拍.mp4"
+        ))));
+    }
+
+    #[test]
+    fn missing_files_are_flagged() {
+        let mut asset = sample("缺失素材.mp4", MediaKind::Video);
+        asset.path =
+            std::env::temp_dir().join(format!("frametale-missing-{}.mp4", uuid::Uuid::new_v4()));
+
+        let mut library = MediaLibrary::new();
+        library.add_all([asset]);
+        assert_eq!(library.check_files(), 1);
+        assert_eq!(library.missing_count(), 1);
+        assert!(library.assets[0].missing);
+    }
+
+    #[test]
+    fn placeholder_asset_is_not_missing() {
+        let mut library = MediaLibrary::new();
+        library.add_all([sample("占位素材.mp4", MediaKind::Video)]);
+        // sample() 的 path 不是真实文件，但这里只验证空路径的占位素材
+        library.assets[0].path = PathBuf::new();
+        assert_eq!(library.check_files(), 0);
+        assert!(!library.assets[0].missing);
     }
 }

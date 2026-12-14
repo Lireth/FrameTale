@@ -4,10 +4,11 @@
 //! 由 UI 展示“未检测到 ffprobe”，不会伪造元数据。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::engine::process::{find_in_path, hidden_command};
 use crate::media::model::MediaKind;
 
 /// 已检测到的 ffprobe。
@@ -18,7 +19,9 @@ pub struct Ffprobe {
 }
 
 /// 单次探测得到的元数据。
-#[derive(Clone, Debug, Default)]
+///
+/// 可序列化，用于把探测结果写入本地缓存，避免重复启动 ffprobe。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProbeData {
     pub kind: Option<MediaKind>,
     pub duration_ms: Option<i64>,
@@ -63,7 +66,7 @@ impl Ffprobe {
         }
 
         // 最后回退到 PATH
-        if let Some(path) = which_ffprobe() {
+        if let Some(path) = find_in_path("ffprobe") {
             if let Some(version) = read_version(&path) {
                 return Some(Self { path, version });
             }
@@ -160,6 +163,16 @@ fn parse_probe_json(json: &Value, path: &Path) -> ProbeData {
         .map(|seconds| (seconds * 1000.0).round() as i64)
         .filter(|ms| *ms > 0);
 
+    // 静态图片在 ffprobe 中同样以 video 流出现，必须单独判定，
+    // 否则 PNG / JPEG / WebP 会被误判成视频素材。
+    if is_still_image(json, path) {
+        data.kind = Some(MediaKind::Image);
+        data.duration_ms = None;
+        data.fps = None;
+        data.audio_codec = None;
+        return data;
+    }
+
     data.kind = if data.video_codec.is_some() {
         Some(MediaKind::Video)
     } else if data.audio_codec.is_some() {
@@ -171,6 +184,41 @@ fn parse_probe_json(json: &Value, path: &Path) -> ProbeData {
     };
 
     data
+}
+
+/// 判断探测对象是否为静态图片。
+///
+/// 依据扩展名与 ffprobe 的 `format_name`（图片解码器输出形如 `png_pipe`）。
+fn is_still_image(json: &Value, path: &Path) -> bool {
+    let by_extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(MediaKind::from_extension)
+        == Some(MediaKind::Image);
+    if by_extension {
+        return true;
+    }
+
+    let format_name = json
+        .get("format")
+        .and_then(|format| format.get("format_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    format_name.split(',').any(|name| {
+        matches!(
+            name.trim(),
+            "image2"
+                | "image2pipe"
+                | "png_pipe"
+                | "jpeg_pipe"
+                | "webp_pipe"
+                | "bmp_pipe"
+                | "tiff_pipe"
+                | "gif_pipe"
+                | "apng"
+        )
+    })
 }
 
 /// 解析 `30000/1001` 形式的有理数。
@@ -194,34 +242,6 @@ fn read_version(binary: &Path) -> Option<String> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     stdout.lines().next().map(|line| line.trim().to_string())
-}
-
-fn which_ffprobe() -> Option<PathBuf> {
-    let output = hidden_command(Path::new("where"))
-        .arg("ffprobe")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let first = stdout.lines().next()?.trim();
-    if first.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(first))
-    }
-}
-
-/// 构造不弹控制台窗口的命令（Windows 下有效）。
-fn hidden_command(program: &Path) -> Command {
-    let mut command = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    command
 }
 
 #[cfg(test)]
@@ -255,5 +275,25 @@ mod tests {
         assert_eq!(data.fps, Some(30.0));
         assert_eq!(data.audio_codec.as_deref(), Some("aac"));
         assert_eq!(data.channels, Some(2));
+    }
+
+    #[test]
+    fn still_image_stream_is_not_a_video() {
+        let json: Value = serde_json::from_str(
+            r#"{
+              "streams": [
+                {"codec_type":"video","codec_name":"png","width":640,"height":360,"avg_frame_rate":"25/1"}
+              ],
+              "format": {"format_name": "png_pipe", "duration": "0.040000"}
+            }"#,
+        )
+        .unwrap();
+
+        let data = parse_probe_json(&json, Path::new("片尾标题.png"));
+        assert_eq!(data.kind, Some(MediaKind::Image));
+        assert_eq!(data.width, Some(640));
+        assert_eq!(data.height, Some(360));
+        assert_eq!(data.duration_ms, None);
+        assert_eq!(data.fps, None);
     }
 }

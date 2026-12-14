@@ -1,7 +1,7 @@
 //! 右侧属性检查器：按当前选择展示素材信息、视频 / 音频属性与片段位置。
 
 use gpui::prelude::*;
-use gpui::{div, px, Div, InteractiveElement};
+use gpui::{div, img, px, Div, InteractiveElement, ObjectFit};
 
 use crate::core::icons::{icon, Icon};
 use crate::core::state::{AppState, Selection};
@@ -242,6 +242,24 @@ fn prop_row(theme: &Theme, label: &str, value: String, mono: bool) -> Div {
 fn asset_sections(asset: &MediaAsset, theme: &Theme) -> Div {
     let mut sections = div().flex().flex_col().gap(px(3.0));
 
+    // 缩略图预览：只展示真实生成的缓存，没有就保持空白，不伪造画面
+    if let Some(path) = asset.thumbnail.as_ref().filter(|path| path.is_file()) {
+        sections = sections.child(
+            div()
+                .w_full()
+                .h(px(140.0))
+                .rounded(px(radius::CONTROL))
+                .overflow_hidden()
+                .bg(theme.bg_input)
+                .child(
+                    img(path.clone())
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain),
+                ),
+        );
+    }
+
     sections = sections
         .child(section_title(theme, "素材信息"))
         .child(prop_row(
@@ -266,6 +284,15 @@ fn asset_sections(asset: &MediaAsset, theme: &Theme) -> Div {
             format_timestamp(asset.imported_at_ms),
             true,
         ));
+
+    if asset.source_modified_ms > 0 {
+        sections = sections.child(prop_row(
+            theme,
+            "修改时间",
+            format_timestamp(asset.source_modified_ms),
+            true,
+        ));
+    }
 
     if asset.kind != crate::media::model::MediaKind::Audio {
         sections = sections
@@ -330,6 +357,8 @@ fn asset_sections(asset: &MediaAsset, theme: &Theme) -> Div {
             "状态",
             if asset.path.as_os_str().is_empty() {
                 "占位素材".to_string()
+            } else if asset.missing {
+                "源文件缺失".to_string()
             } else if asset.file_exists() {
                 "已找到源文件".to_string()
             } else {
@@ -337,6 +366,13 @@ fn asset_sections(asset: &MediaAsset, theme: &Theme) -> Div {
             },
             false,
         ));
+
+    if asset.missing {
+        sections = sections.child(note_row(
+            theme,
+            "源文件已丢失：该素材无法预览或导出，请重新导入或恢复文件后再打开项目。",
+        ));
+    }
 
     if let Some(note) = &asset.note {
         sections = sections.child(note_row(theme, note));

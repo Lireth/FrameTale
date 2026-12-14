@@ -29,6 +29,10 @@ pub struct TextField {
     text: String,
     placeholder: SharedString,
     hint: Option<SharedString>,
+    /// 元素 ID，界面中多个输入框必须不同。
+    element_id: SharedString,
+    /// 前置图标。
+    leading_icon: Icon,
     /// 聚焦后第一次输入会替换全部内容。
     selected_all: bool,
     /// 输入法组合中的字节区间。
@@ -49,14 +53,36 @@ impl TextField {
             text: String::new(),
             placeholder: placeholder.into(),
             hint,
+            element_id: SharedString::from("text-field"),
+            leading_icon: Icon::Search,
             selected_all: false,
             marked_range: None,
         }
     }
 
+    /// 指定元素 ID（同一界面内多个输入框需要唯一）。
+    pub fn with_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.element_id = id.into();
+        self
+    }
+
+    /// 指定前置图标。
+    pub fn with_icon(mut self, icon: Icon) -> Self {
+        self.leading_icon = icon;
+        self
+    }
+
     /// 当前文本。
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// 替换全部内容（打开表单时回填当前值）。
+    pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.text = text.into();
+        self.selected_all = false;
+        self.marked_range = None;
+        cx.notify();
     }
 
     /// 聚焦并全选，便于直接覆盖输入。
@@ -238,6 +264,8 @@ impl Render for TextField {
         let text = self.text.clone();
         let placeholder = self.placeholder.clone();
         let hint = self.hint.clone();
+        let element_id = self.element_id.clone();
+        let leading_icon = self.leading_icon;
         let is_empty = text.is_empty();
 
         let focus_handle = self.focus_handle.clone();
@@ -286,7 +314,7 @@ impl Render for TextField {
         }
 
         let mut container = div()
-            .id(ElementId::Name("media-search".into()))
+            .id(ElementId::Name(element_id))
             .relative()
             .flex()
             .items_center()
@@ -324,7 +352,7 @@ impl Render for TextField {
                     _ => {}
                 }
             }))
-            .child(icon(Icon::Search, 16.0, theme.text_secondary))
+            .child(icon(leading_icon, 16.0, theme.text_secondary))
             .child(text_row)
             .child(input_area);
 
