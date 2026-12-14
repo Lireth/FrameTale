@@ -673,6 +673,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 取消导出：真实启动编码后立刻取消，验证
+    /// 1) 收到 Cancelled 事件；2) 临时文件被清理；3) 目标文件未被创建；4) 线程正常退出。
+    ///
+    /// 需要 `FRAMETALE_CANCEL_FIXTURE=<视频文件>`；未设置时跳过。
+    #[test]
+    fn cancel_cleans_partial_and_reports_cancelled() {
+        let Ok(fixture) = std::env::var("FRAMETALE_CANCEL_FIXTURE") else {
+            return;
+        };
+        let path = PathBuf::from(&fixture);
+        assert!(path.is_file(), "素材不存在：{fixture}");
+        let Some(ffmpeg) = Ffmpeg::detect() else {
+            eprintln!("未检测到 ffmpeg，跳过取消验收");
+            return;
+        };
+        let Some(probe) = Ffprobe::detect() else {
+            eprintln!("未检测到 ffprobe，跳过取消验收");
+            return;
+        };
+        let data = probe.probe(&path).expect("ffprobe 应能读取素材");
+        let duration = data.duration_ms.unwrap_or(3_000);
+
+        let mut media = MediaLibrary::new();
+        let asset = MediaAsset {
+            id: Uuid::new_v4(),
+            name: "取消验收".to_string(),
+            path: path.clone(),
+            kind: MediaKind::Video,
+            duration_ms: Some(duration),
+            width: data.width,
+            height: data.height,
+            fps: data.fps,
+            video_codec: data.video_codec,
+            audio_codec: data.audio_codec,
+            sample_rate: data.sample_rate,
+            channels: data.channels,
+            file_size: std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
+            source_modified_ms: 0,
+            imported_at_ms: 0,
+            missing: false,
+            thumbnail: None,
+            note: None,
+        };
+        media.add_all([asset.clone()]);
+
+        let mut timeline = Timeline::new_default();
+        let mut clip = Clip::new("片段", MediaKind::Video, 0, duration, Some(asset.id), false);
+        clip.source_in_ms = 0;
+        timeline.tracks[1].clips.push(clip);
+
+        let settings = ExportSettings {
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            bitrate_kbps: 16_000,
+            prefer_hardware: true,
+        };
+        let plan = crate::engine::render_plan::build(
+            &ProjectSettings::default(),
+            &media,
+            &timeline,
+        )
+        .expect("渲染计划");
+
+        let dir = std::env::temp_dir().join(format!("frametale-cancel-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("取消.mp4");
+        let part = partial_path(&output);
+
+        let job = start(
+            ffmpeg,
+            Some(probe),
+            ExportRequest {
+                plan,
+                settings,
+                output: output.clone(),
+                allow_overwrite: true,
+                probes: Vec::new(),
+            },
+        )
+        .expect("导出任务应能启动");
+
+        // 等编码真正开始（收到 Started 事件）后再取消，确保测的是运行中取消。
+        let mut saw_started = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut cancelled = false;
+        while std::time::Instant::now() < deadline {
+            while let Some(event) = job.try_recv() {
+                match event {
+                    ExportEvent::Started { .. } => {
+                        saw_started = true;
+                        job.cancel();
+                    }
+                    ExportEvent::Cancelled => {
+                        cancelled = true;
+                    }
+                    ExportEvent::Failed { error, .. } => panic!("取消过程中不应失败：{error}"),
+                    _ => {}
+                }
+            }
+            if cancelled {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        assert!(saw_started, "应当先真正开始编码再取消");
+        assert!(cancelled, "取消后必须收到 Cancelled 事件");
+        assert!(!output.exists(), "取消后不应留下目标文件");
+        assert!(!part.exists(), "取消后必须清理临时文件");
+
+        drop(job);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 端到端验收：`FRAMETALE_EXPORT_FIXTURE=<目录>` 时用目录中的真实视频
     /// 组装多片段 / 多轨时间线，真实导出并校验。
     ///

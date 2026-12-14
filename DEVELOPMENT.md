@@ -134,9 +134,26 @@ ffmpeg 查找顺序相同，环境变量为 `FRAMETALE_FFMPEG`。
 - 统一扩展名 `.frametale`，文档顶层包含 `schema_version`、`project`、`media`、`timeline`；
 - `schema_version` 当前为 4，`persistence::migrate` 负责把旧版本升级到当前版本（v1 → v2 补齐素材文件状态字段，v2 → v3 补齐片段源入点，v3 → v4 补齐音量与音频开关），未来新增版本只需追加一个分支；
 - 保存流程：同目录临时文件 → `sync_all` → 尽力备份 `.bak` → 原子 `rename` 替换，失败时清理临时文件并如实返回错误；
+- 运行期保存走「UI 生成文档快照 → 后台线程写盘 → UI 回写状态」两阶段，并用 `edit_seq`
+  判断保存期间是否又有新修改（有则保持未保存），避免「显示已保存但内容没写进去」；
+- 读取同样在后台：`load_for_open`（含 `.bak` 回退与结构体检）→ `apply_loaded`；
 - 项目 JSON 只记录素材路径与元数据，不内嵌媒体二进制；`Project::path` 为运行期字段，不写入文件；
-- 最近打开列表保存在 `%APPDATA%\FrameTale\recent-projects.json`，最多 10 条，文件缺失的条目在界面中标注；
-- `project_service::autosave` 为自动保存预留接口（写入 `%LOCALAPPDATA%\FrameTale\autosave\<项目ID>.frametale`，不改动主文件）。
+- 最近打开列表保存在 `%APPDATA%\FrameTale\recent-projects.json`，最多 10 条，文件缺失的条目在界面中标注，写回在后台完成；
+- 自动保存见第 8.1 节。
+
+## 8.1 自动保存与崩溃恢复
+
+`services/autosave.rs`：
+
+- **自动保存**：`Workbench::ensure_autosave_pump` 每 5 秒判定一次，满足
+  「有未保存修改 + 内容静止 ≥2.5s + 距上次 ≥15s」才写盘；写入
+  `%LOCALAPPDATA%\FrameTale\autosave\<项目ID>.frametale` 与同名 `.json` 元信息，
+  **不改动项目主文件**；手工保存成功后删除对应自动保存。
+- **崩溃判定**：启动写 `session.json`，正常退出（`on_window_closed` / 退出命令）删除；
+  下次启动若残留标记，且存在可恢复的自动保存，就弹出恢复面板。
+- **恢复**：`restore_autosave` 在后台读取文档，载入后把项目标记为「未保存」，
+  并提示用户另存；「丢弃」直接删除该副本。
+- 面板最多列出 3 条（按时间倒序），7 天以上的遗留副本在启动时清理。
 
 ## 9. 时间线编辑
 
@@ -255,12 +272,39 @@ cargo run                     # 运行
 cargo run -- --sample         # 运行并载入示例项目（界面预览用）
 cargo run -- --open <项目>     # 启动时打开指定 .frametale 项目
 cargo run -- --import <文件…>  # 启动时批量导入素材（路径可含中文）
-cargo test                    # 单元测试
+cargo test                    # 单元测试（133 项）
 cargo clippy --all-targets    # 静态检查（可选）
 cargo fmt                     # 格式化
+
+# 发布打包：免安装 ZIP + 单文件安装程序（target\package）
+powershell -ExecutionPolicy Bypass -File installer\build-package.ps1
+
+# 应用内端到端自检（真实 ffprobe / ffmpeg / 持久化 / 导出，输出 JSON 报告）
+target\release\FrameTale.exe --self-test D:\out\report.json `
+    --self-test-media D:\素材 --self-test-export D:\out\test.mp4
 ```
 
-单元测试覆盖：时间码格式化、时长与文件大小格式化、时间戳换算、撤销栈、时间线缩放与播放头夹取、媒体筛选、路径归一化、ffprobe JSON 解析（含图片判定）、探测缓存命中规则、缩略图缓存键、导入去重与失败处理、项目保存 / 加载与版本迁移、最近项目列表、播放推进、预览解码（帧换算、逐帧步进、预览尺寸、缓存淘汰、硬件加速解析、ffmpeg 参数），以及渲染计划（层级 / 出入点 / 混音 / 静音 / 隐藏 / 缺失素材）、滤镜图与编码参数、硬件编码器选择、进度解析、导出校验容差、拼接 / 音量 / 音视频分离。
+### 13.1 性能采样
+
+- `FRAMETALE_PERF_LOG=1`：把主线程 `render()` 耗时按 120 帧聚合写入
+  `%LOCALAPPDATA%\FrameTale\perf.log`（配合 `FRAMETALE_PERF_TRUNCATE=1` 清空历史）；
+- `FRAMETALE_NO_CULL=1`：关闭时间线视口裁剪，用于 A/B 对比；
+- `FRAMETALE_PERF_REPORT=1` 时 `cargo test` 会跑 `services::perf_tests`，
+  打印 100 / 1000 / 10000 片段的时间线操作、快照、序列化与项目读写耗时；
+- `FRAMETALE_PERF_PROJECT_OUT` + `FRAMETALE_PERF_PROJECT_CLIPS` 可生成指定片段数的
+  压力测试项目。
+
+### 13.2 打包与安装
+
+- `installer/build-package.ps1`：复制 release exe 与文档到 `target\package`，
+  生成 ZIP，并用 `rustc` 编译 `installer/stub.rs`（自解压 stub）后追加载荷，
+  产出单文件安装程序；
+- `installer/install.ps1`：按用户安装到 `%LOCALAPPDATA%\Programs\FrameTale`，
+  创建开始菜单 / 桌面快捷方式、HKCU 卸载项与 `.frametale` 关联，无需管理员权限；
+- `installer/uninstall.ps1`：移除上述内容，默认保留用户数据（`-PurgeData` 可清理）；
+- 所有 `.ps1` 必须保存为 **UTF-8 with BOM**，否则 Windows PowerShell 会按 ANSI 解析导致中文乱码与语法错误。
+
+单元测试（133 项）覆盖：时间码格式化、时长与文件大小格式化、时间戳与相对时间、撤销栈（含内存预算）、时间线缩放与播放头夹取、媒体筛选、路径归一化、ffprobe JSON 解析（含图片判定）、探测缓存命中规则、缩略图缓存键、导入去重与失败处理、项目保存 / 加载与版本迁移、项目结构修复、最近项目列表、播放推进、预览解码（帧换算、逐帧步进、预览尺寸、缓存淘汰、硬件加速解析、ffmpeg 参数），以及渲染计划（层级 / 出入点 / 混音 / 静音 / 隐藏 / 缺失素材）、滤镜图与编码参数、硬件编码器选择、进度解析、导出校验容差、导出取消清理、拼接 / 音量 / 音视频分离、自动保存元信息。
 
 `FRAMETALE_ACCEPTANCE_MEDIA=<目录>` 时额外执行端到端验收测试：真实 ffprobe 探测一批媒体、ffmpeg 生成缩略图、保存项目后重新读取并校验。
 
@@ -268,10 +312,16 @@ cargo fmt                     # 格式化
 
 `FRAMETALE_DECODE_FIXTURE=<视频文件>` 时额外执行真实解码测试：连续取三个相邻时间点的帧，校验交付帧尺寸、请求序号与会话复用次数，并打印实际生效的解码方式。
 
+`FRAMETALE_CANCEL_FIXTURE=<视频文件>` 时执行真实取消测试：启动编码 → 收到 Started 后取消 → 断言收到 Cancelled、无目标文件、无 `.partial.mp4`。
+
 `FRAMETALE_EXPORT_FIXTURE=<目录>` 时执行真实导出验收：取目录中前 3 个视频，组装多片段主轨 + 叠加轨 + 分离音频轨，使用当前可用编码器导出并逐项校验。可选：
 
 - `FRAMETALE_EXPORT_OUT=<文件>`：输出位置（会保留文件）；
 - `FRAMETALE_EXPORT_PROJECT_OUT=<项目>`：保存一份同内容的 `.frametale`，可直接 `--open` 检查时间线。
+
+`--self-test <报告> --self-test-media <目录> --self-test-export <文件>` 在**真实应用进程**中跑
+「新建 → 导入 → 加入时间线 → 移动 → 裁剪 → 分割 → 预览 → 播放 → 保存 → 重开 → 导出 → 复核」
+12 步并输出 JSON 报告；设置 `FRAMETALE_SELFTEST_QUIT=1` 时结束后自动退出。
 
 ## 14. 依赖说明
 

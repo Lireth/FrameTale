@@ -225,6 +225,14 @@ pub struct Timeline {
     /// 轨道区纵向滚动偏移（像素），运行期视图状态，不写入项目文件。
     #[serde(skip)]
     pub scroll_y_px: f32,
+    /// 是否吸附到 10ms 网格（运行期开关，不写入项目文件）。
+    #[serde(skip, default = "default_snap_enabled")]
+    pub snap_enabled: bool,
+}
+
+/// 吸附默认开启。
+fn default_snap_enabled() -> bool {
+    true
 }
 
 /// 缩放下限（每秒 8 像素）。
@@ -255,6 +263,7 @@ impl Timeline {
             pixels_per_second: DEFAULT_PPS,
             scroll_ms: 0,
             scroll_y_px: 0.0,
+            snap_enabled: true,
         }
     }
 

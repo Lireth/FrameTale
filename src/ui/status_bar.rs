@@ -11,15 +11,28 @@ use crate::utils::timecode::format_clock;
 /// 渲染状态栏。
 pub fn render(state: &AppState, theme: &Theme) -> Div {
     let saved = !state.dirty;
-    let dot_color = if saved { theme.success } else { theme.warning };
-    let save_text = if saved {
-        "已保存".to_string()
+    let (dot_color, save_text) = if state.saving {
+        (theme.accent, "保存中…".to_string())
+    } else if state.opening {
+        (theme.accent, "打开中…".to_string())
+    } else if saved {
+        (theme.success, "已保存".to_string())
+    } else if state.autosave_error.is_some() {
+        (theme.danger, "有未保存的更改（自动保存失败）".to_string())
+    } else if let Some(ms) = state.autosaved_at_ms {
+        (
+            theme.warning,
+            format!(
+                "有未保存的更改 · 自动保存于 {}",
+                crate::utils::clock::format_relative_time(ms)
+            ),
+        )
     } else {
-        "有未保存的更改".to_string()
+        (theme.warning, "有未保存的更改".to_string())
     };
     let save_time = state
         .last_saved_at_ms
-        .map(|ms| format!(" · {}", crate::utils::clock::format_timestamp(ms)))
+        .map(|ms| format!(" · {}", format_timestamp_local(ms)))
         .unwrap_or_default();
 
     let ffprobe_text = match &state.ffprobe {
@@ -141,10 +154,15 @@ pub fn render(state: &AppState, theme: &Theme) -> Div {
                     format_clock(state.uptime_seconds() as i64 * 1000)
                 ))
                 .child(div().w(px(1.0)).h(px(10.0)).bg(theme.border))
-                .child("GPUI 0.3.0")
+                .child(format!("v{}", env!("CARGO_PKG_VERSION")))
                 .child(div().w(px(1.0)).h(px(10.0)).bg(theme.border))
                 .child(state.project.resolution_label()),
         )
+}
+
+/// 状态栏的时间戳：与 `format_timestamp` 一致（UTC 口径，仅作参考）。
+fn format_timestamp_local(ms: u64) -> String {
+    crate::utils::clock::format_timestamp(ms)
 }
 
 /// 只保留版本号片段，避免状态栏过长。

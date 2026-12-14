@@ -77,7 +77,9 @@ pub async fn import_paths_async(
 ///
 /// - 扩展名不支持、文件不存在、无法读取都会记为错误；
 /// - 路径已存在于媒体库（或在本次批次中重复）会被跳过；
-/// - 探测缓存命中时不启动 ffprobe。
+/// - 探测缓存命中时不启动 ffprobe；
+/// - 未命中缓存的文件用「有限并发」调用 ffprobe（并发数 = min(4, CPU 核数)），
+///   一批几十个文件时比串行快数倍，同时不会把机器压满。
 pub fn import_paths(
     paths: &[PathBuf],
     ffprobe: Option<&Ffprobe>,
@@ -87,16 +89,72 @@ pub fn import_paths(
     let mut outcome = ImportOutcome::default();
     let mut seen = existing.clone();
 
+    // 第一步：去重 + 扩展名校验 + 缓存命中，得到「待探测」任务列表。
+    let mut slots: Vec<Option<Result<MediaAsset, String>>> = Vec::with_capacity(paths.len());
+    let mut jobs: Vec<(usize, PathBuf, u64, u64)> = Vec::new();
+
     for path in paths {
         let key = normalize_key(path);
         if seen.contains(&key) {
             outcome.duplicates.push(file_name(path));
             continue;
         }
+        let mut asset = match base_asset(path) {
+            Ok(asset) => asset,
+            Err(error) => {
+                slots.push(Some(Err(error)));
+                continue;
+            }
+        };
+        seen.insert(key);
 
-        match build_asset(path, ffprobe, cache, &mut outcome) {
-            Ok(asset) => {
-                seen.insert(key);
+        let size = asset.file_size;
+        let modified = asset.source_modified_ms;
+        if let Some(cached) = cache.get(path, size, modified) {
+            outcome.cache_hits += 1;
+            apply_probe(&mut asset, &cached);
+            slots.push(Some(Ok(asset)));
+        } else {
+            jobs.push((slots.len(), path.clone(), size, modified));
+            slots.push(Some(Ok(asset)));
+        }
+    }
+
+    // 第二步：并发探测未命中缓存的文件。
+    if !jobs.is_empty() {
+        if let Some(probe) = ffprobe {
+            let results = probe_paths(probe, &jobs);
+            for (index, result) in results {
+                let Some(Some(Ok(asset))) = slots.get_mut(index) else {
+                    continue;
+                };
+                match result {
+                    Ok(data) => {
+                        cache.insert(&asset.path, asset.file_size, asset.source_modified_ms, data.clone());
+                        apply_probe(asset, &data);
+                    }
+                    Err(error) => {
+                        asset.note = Some(format!("元数据探测失败：{error}"));
+                    }
+                }
+            }
+        } else {
+            for (index, _, _, _) in &jobs {
+                if let Some(Some(Ok(asset))) = slots.get_mut(*index) {
+                    asset.note = Some("未检测到 ffprobe，元数据待补充".to_string());
+                }
+            }
+        }
+    }
+
+    // 第三步：按输入顺序输出结果。
+    for slot in slots.into_iter().flatten() {
+        match slot {
+            Ok(mut asset) => {
+                // 图片没有时长，补一个默认展示时长
+                if asset.kind == MediaKind::Image && asset.duration_ms.is_none() {
+                    asset.duration_ms = Some(5_000);
+                }
                 outcome.assets.push(asset);
             }
             Err(error) => outcome.errors.push(error),
@@ -106,12 +164,59 @@ pub fn import_paths(
     outcome
 }
 
-fn build_asset(
-    path: &Path,
-    ffprobe: Option<&Ffprobe>,
-    cache: &mut ProbeCache,
-    outcome: &mut ImportOutcome,
-) -> Result<MediaAsset, String> {
+/// 探测并发数：上限 4，避免几十个 ffprobe 同时把磁盘打满。
+fn probe_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(2)
+        .clamp(1, 4)
+}
+
+/// 用有限并发执行 ffprobe，返回与输入索引对应的探测结果。
+fn probe_paths(
+    probe: &Ffprobe,
+    jobs: &[(usize, PathBuf, u64, u64)],
+) -> Vec<(usize, Result<ProbeData, String>)> {
+    let threads = probe_concurrency().min(jobs.len()).max(1);
+    if threads == 1 {
+        return jobs
+            .iter()
+            .map(|(index, path, _, _)| (*index, probe.probe(path)))
+            .collect();
+    }
+
+    let chunk = (jobs.len() + threads - 1) / threads;
+    let mut results: Vec<(usize, Result<ProbeData, String>)> = Vec::with_capacity(jobs.len());
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .chunks(chunk.max(1))
+            .map(|group| {
+                scope.spawn(move || {
+                    group
+                        .iter()
+                        .map(|(index, path, _, _)| (*index, probe.probe(path)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk_results) => results.extend(chunk_results),
+                Err(_) => {
+                    // 子线程 panic 不应该让整批导入失败：缺失的结果保持「未探测」。
+                    tracing::warn!("ffprobe 探测线程异常退出");
+                }
+            }
+        }
+    });
+
+    results
+}
+
+/// 校验文件并构造尚未带元数据的素材骨架。
+fn base_asset(path: &Path) -> Result<MediaAsset, String> {
     let name = file_name(path);
     let ext = extension(path).unwrap_or_default();
 
@@ -128,7 +233,7 @@ fn build_asset(
     let size = file_size(path);
     let modified = modified_ms(path);
 
-    let mut asset = MediaAsset {
+    Ok(MediaAsset {
         id: Uuid::new_v4(),
         name,
         path: path.to_path_buf(),
@@ -147,36 +252,7 @@ fn build_asset(
         missing: false,
         thumbnail: thumbnail::cached_path(path, size, modified),
         note: None,
-    };
-
-    // 1) 先查缓存，避免重复读取大型媒体
-    if let Some(cached) = cache.get(path, size, modified) {
-        outcome.cache_hits += 1;
-        apply_probe(&mut asset, &cached);
-    } else {
-        // 2) 未命中缓存时调用 ffprobe，并写回缓存
-        match ffprobe {
-            Some(probe) => match probe.probe(path) {
-                Ok(data) => {
-                    cache.insert(path, size, modified, data.clone());
-                    apply_probe(&mut asset, &data);
-                }
-                Err(error) => {
-                    asset.note = Some(format!("元数据探测失败：{error}"));
-                }
-            },
-            None => {
-                asset.note = Some("未检测到 ffprobe，元数据待补充".to_string());
-            }
-        }
-    }
-
-    // 图片没有时长，补一个默认展示时长
-    if asset.kind == MediaKind::Image && asset.duration_ms.is_none() {
-        asset.duration_ms = Some(5_000);
-    }
-
-    Ok(asset)
+    })
 }
 
 fn apply_probe(asset: &mut MediaAsset, data: &ProbeData) {
@@ -232,7 +308,10 @@ pub fn plan_thumbnails(assets: &[MediaAsset]) -> Vec<ThumbnailJob> {
         .collect()
 }
 
-/// 依次执行缩略图任务（阻塞工作，必须在后台线程运行）。
+/// 执行缩略图任务（阻塞工作，必须在后台线程运行）。
+///
+/// 视频抽帧是 CPU 密集的 ffmpeg 调用，串行处理大批素材会很慢，
+/// 这里用 3 路并发（再高会让机械硬盘与低配机器明显变慢）。
 pub fn generate_thumbnails(jobs: &[ThumbnailJob], ffmpeg: Option<&Ffmpeg>) -> Vec<ThumbnailUpdate> {
     let Some(ffmpeg) = ffmpeg else {
         return jobs
@@ -245,22 +324,51 @@ pub fn generate_thumbnails(jobs: &[ThumbnailJob], ffmpeg: Option<&Ffmpeg>) -> Ve
             .collect();
     };
 
-    jobs.iter()
-        .map(
-            |job| match ffmpeg.generate(&job.source, job.kind, job.duration_ms, &job.target) {
-                Ok(()) => ThumbnailUpdate {
-                    asset_id: job.asset_id,
-                    thumbnail: Some(job.target.clone()),
-                    error: None,
-                },
-                Err(error) => ThumbnailUpdate {
-                    asset_id: job.asset_id,
-                    thumbnail: None,
-                    error: Some(error),
-                },
-            },
-        )
-        .collect()
+    let threads = 3.min(jobs.len()).max(1);
+    if threads == 1 {
+        return jobs.iter().map(|job| run_thumbnail(ffmpeg, job)).collect();
+    }
+
+    let chunk = (jobs.len() + threads - 1) / threads;
+    let mut updates = Vec::with_capacity(jobs.len());
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .chunks(chunk.max(1))
+            .map(|group| {
+                scope.spawn(move || {
+                    group
+                        .iter()
+                        .map(|job| run_thumbnail(ffmpeg, job))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk_updates) => updates.extend(chunk_updates),
+                Err(_) => tracing::warn!("缩略图生成线程异常退出"),
+            }
+        }
+    });
+
+    updates
+}
+
+fn run_thumbnail(ffmpeg: &Ffmpeg, job: &ThumbnailJob) -> ThumbnailUpdate {
+    match ffmpeg.generate(&job.source, job.kind, job.duration_ms, &job.target) {
+        Ok(()) => ThumbnailUpdate {
+            asset_id: job.asset_id,
+            thumbnail: Some(job.target.clone()),
+            error: None,
+        },
+        Err(error) => ThumbnailUpdate {
+            asset_id: job.asset_id,
+            thumbnail: None,
+            error: Some(error),
+        },
+    }
 }
 
 /// 在后台线程池中生成缩略图。

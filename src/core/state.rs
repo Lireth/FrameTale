@@ -148,6 +148,21 @@ pub struct PreviewTarget {
     pub cache_key: FrameKey,
 }
 
+/// 导出面板需要的时间线摘要（在后台构建，避免每帧重算渲染计划）。
+#[derive(Clone, Debug)]
+pub struct ExportSummary {
+    /// 生成摘要时的编辑序号：编辑后摘要自动失效。
+    pub edit_seq: u64,
+    /// 画面层描述（底 → 顶）。
+    pub layers: String,
+    /// 参与混音的音频段数。
+    pub audio_segments: usize,
+    /// 总时长（毫秒）。
+    pub duration_ms: i64,
+    /// 无法导出时的真实原因。
+    pub error: Option<String>,
+}
+
 /// 导出工作面状态（运行期，不写入项目文件）。
 pub struct ExportState {
     pub settings: ExportSettings,
@@ -166,6 +181,10 @@ pub struct ExportState {
     pub report: Option<ExportReport>,
     /// 最近一次失败原因。
     pub error: Option<String>,
+    /// 时间线摘要缓存（后台计算，按 `edit_seq` 失效）。
+    pub summary: Option<ExportSummary>,
+    /// 是否正在后台分析时间线。
+    pub summary_pending: bool,
 }
 
 impl Default for ExportState {
@@ -182,6 +201,8 @@ impl Default for ExportState {
             job: None,
             report: None,
             error: None,
+            summary: None,
+            summary_pending: false,
         }
     }
 }
@@ -229,6 +250,29 @@ pub struct AppState {
     pub preview: PreviewState,
     /// 导出工作面（设置、进度、任务句柄）。
     pub export: ExportState,
+    /// 编辑序号：每次 `mark_dirty` 自增。
+    ///
+    /// 异步保存用它判断「保存期间用户是否又改了东西」，避免把已过期的
+    /// 保存结果当成当前状态的已保存。
+    pub edit_seq: u64,
+    /// 是否有保存任务在执行（界面上显示「保存中…」）。
+    pub saving: bool,
+    /// 是否正在后台读取项目（界面上显示「打开中…」）。
+    pub opening: bool,
+    /// 正在导入的文件数（0 表示空闲）。
+    pub importing: usize,
+    /// 本次导入的文件总数（用于显示进度文案）。
+    pub import_total: usize,
+    /// 最近一次自动保存完成时间（Unix 毫秒）。
+    pub autosaved_at_ms: Option<u64>,
+    /// 最近一次自动保存失败原因。
+    pub autosave_error: Option<String>,
+    /// 是否有自动保存正在写盘。
+    pub autosave_inflight: bool,
+    /// 启动时发现的、可恢复的自动保存（按时间倒序）。
+    pub recovery: Vec<crate::services::autosave::AutosaveEntry>,
+    /// 上次运行是否异常退出。
+    pub crashed_last_run: bool,
 }
 
 impl AppState {
@@ -256,6 +300,16 @@ impl AppState {
             decoder,
             preview: PreviewState::default(),
             export: ExportState::default(),
+            edit_seq: 0,
+            saving: false,
+            opening: false,
+            importing: 0,
+            import_total: 0,
+            autosaved_at_ms: None,
+            autosave_error: None,
+            autosave_inflight: false,
+            recovery: Vec::new(),
+            crashed_last_run: false,
         }
     }
 
@@ -282,6 +336,7 @@ impl AppState {
     /// 标记项目已修改。
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.edit_seq = self.edit_seq.wrapping_add(1);
         self.project.modified_at_ms = now_ms();
     }
 

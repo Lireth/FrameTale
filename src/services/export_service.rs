@@ -49,6 +49,39 @@ pub fn detect_encoders(ffmpeg: Option<Ffmpeg>) -> Result<Vec<EncoderProbe>, Stri
     Ok(hardware::detect_cached(&ffmpeg))
 }
 
+/// 构建导出面板需要的时间线摘要。
+///
+/// 渲染计划的构建成本与片段数成正比（1 万片段约 0.4 秒），因此必须在后台执行：
+/// 面板渲染时只读缓存，绝不每帧重算。
+pub fn summarize(
+    settings: &crate::project::model::ProjectSettings,
+    media: &crate::media::model::MediaLibrary,
+    timeline: &crate::timeline::model::Timeline,
+    edit_seq: u64,
+) -> crate::core::state::ExportSummary {
+    match crate::engine::render_plan::build(settings, media, timeline) {
+        Ok(plan) => crate::core::state::ExportSummary {
+            edit_seq,
+            layers: plan
+                .layers
+                .iter()
+                .map(|layer| format!("{}({})", layer.track_name, layer.clips.len()))
+                .collect::<Vec<_>>()
+                .join(" · "),
+            audio_segments: plan.audio.len(),
+            duration_ms: plan.duration_ms,
+            error: None,
+        },
+        Err(error) => crate::core::state::ExportSummary {
+            edit_seq,
+            layers: String::new(),
+            audio_segments: 0,
+            duration_ms: timeline.content_duration_ms(),
+            error: Some(error),
+        },
+    }
+}
+
 /// 清理文件名中的 Windows 非法字符。
 pub fn sanitize_file_name(name: &str) -> String {
     let sanitized: String = name

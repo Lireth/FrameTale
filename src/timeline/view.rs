@@ -119,6 +119,16 @@ fn toolbar(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -
                     CommandId::DeleteClip,
                     cx,
                 ))
+                .child(toggle_chip(
+                    state,
+                    theme,
+                    "tl-snap",
+                    Icon::Magnet,
+                    "吸附",
+                    CommandId::ToggleSnap,
+                    state.timeline.snap_enabled,
+                    cx,
+                ))
                 .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(theme.border))
                 .child(action_chip(
                     state,
@@ -240,8 +250,66 @@ fn action_chip(
     element
 }
 
-fn tool_chip(theme: &Theme, kind: Icon, label: &str, active: bool, enabled: bool) -> Div {
+/// 带开关状态的工具条按钮（吸附等）。
+fn toggle_chip(
+    state: &AppState,
+    theme: &Theme,
+    id: &'static str,
+    kind: Icon,
+    label: &str,
+    command: CommandId,
+    active: bool,
+    cx: &mut gpui::Context<Workbench>,
+) -> Stateful<Div> {
+    let enabled = command.availability(state).is_ready();
     let foreground = if !enabled {
+        theme.text_disabled
+    } else if active {
+        theme.text_primary
+    } else {
+        theme.text_secondary
+    };
+    let icon_color = if !enabled {
+        theme.text_disabled
+    } else if active {
+        theme.accent
+    } else {
+        theme.text_secondary
+    };
+    let hover_bg = theme.bg_hover;
+
+    let mut element = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(radius::CONTROL))
+        .bg(if active {
+            theme.bg_panel_2
+        } else {
+            theme.bg_panel
+        })
+        .border_1()
+        .border_color(if active { theme.border } else { theme.bg_panel })
+        .text_size(px(12.0))
+        .text_color(foreground)
+        .child(icon(kind, 16.0, icon_color))
+        .child(label.to_string());
+
+    if enabled {
+        element = element
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.dispatch(command, window, cx);
+            }));
+    }
+    element
+}
+
+fn tool_chip(theme: &Theme, kind: Icon, label: &str, active: bool, enabled: bool) -> Div {    let foreground = if !enabled {
         theme.text_disabled
     } else if active {
         theme.text_primary
@@ -579,8 +647,14 @@ fn lanes(
         .right(px(0.0))
         .flex()
         .flex_col();
+    // 视口宽度来自上一帧的刻度区域测量结果；首帧尚未测量时不做裁剪（全部绘制）。
+    let visible_px = ruler_bounds
+        .get()
+        .map(|bounds| f32::from(bounds.size.width))
+        .filter(|width| *width > 1.0)
+        .unwrap_or(0.0);
     for track in &state.timeline.tracks {
-        lane_stack = lane_stack.child(lane(track, state, ghost, theme, cx));
+        lane_stack = lane_stack.child(lane(track, state, ghost, visible_px, theme, cx));
     }
 
     let lanes_viewport = div()
@@ -607,8 +681,13 @@ fn lanes(
         .child(playhead)
 }
 
-fn tick_steps(pps: f32) -> (i64, i64) {
-    if pps >= 48.0 {
+/// 视口裁剪开关（`FRAMETALE_NO_CULL=1` 可关闭，用于 A/B 性能对比）。
+fn culling_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FRAMETALE_NO_CULL").is_none())
+}
+
+fn tick_steps(pps: f32) -> (i64, i64) {    if pps >= 48.0 {
         (5, 1)
     } else if pps >= 24.0 {
         (10, 2)
@@ -659,6 +738,7 @@ fn lane(
     track: &Track,
     state: &AppState,
     ghost: Option<&DragGhost>,
+    visible_px: f32,
     theme: &Theme,
     cx: &mut gpui::Context<Workbench>,
 ) -> Stateful<Div> {
@@ -725,7 +805,18 @@ fn lane(
     }
 
     for clip in &track.clips {
-        container = container.child(clip_element(state, track, clip, theme, cx));
+        // 视口裁剪：只绘制与可视区域相交的片段（外加 200px 过扫描，避免边缘闪烁）。
+        // 片段很多时这是时间线保持流畅的关键——不可见的片段不产生任何元素。
+        if culling_enabled() && visible_px > 1.0 {
+            let left = state.timeline.ms_to_view_px(clip.start_ms);
+            let right = state.timeline.ms_to_view_px(clip.end_ms());
+            if right < -200.0 || left > visible_px + 200.0 {
+                continue;
+            }
+        }
+        container = container.child(clip_element(
+            state, track, clip, visible_px, theme, cx,
+        ));
     }
 
     container
@@ -735,6 +826,7 @@ fn clip_element(
     state: &AppState,
     track: &Track,
     clip: &Clip,
+    visible_px: f32,
     theme: &Theme,
     cx: &mut gpui::Context<Workbench>,
 ) -> Stateful<Div> {
@@ -855,7 +947,7 @@ fn clip_element(
     }
 
     if clip.kind == MediaKind::Video && !clip.missing {
-        element = element.child(film_ticks(theme, width));
+        element = element.child(film_ticks(theme, left, width, visible_px));
     }
 
     if selected {
@@ -926,20 +1018,41 @@ fn trim_handle(
 }
 
 /// 视频片段的胶片分隔线（纯装饰，不代表真实帧内容）。
-fn film_ticks(theme: &Theme, width: f32) -> Div {
+///
+/// 只绘制落在可视窗口内的分隔线：片段被放大到很长时，装饰元素数量仍然有界。
+fn film_ticks(theme: &Theme, left: f32, width: f32, visible_px: f32) -> Div {
+    const STEP: f32 = 64.0;
+    const MAX_TICKS: usize = 64;
+
     let mut ticks = div().absolute().inset_0().opacity(0.35);
-    let mut x = 64.0;
-    while x < width {
-        ticks = ticks.child(
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(3.0))
-                .bottom(px(0.0))
-                .w(px(1.0))
-                .bg(theme.clip_video_edge),
-        );
-        x += 64.0;
+    // 片段在视口内的可见区间（相对片段左边缘）
+    let view_start = (-left).max(0.0);
+    let view_end = if visible_px > 1.0 {
+        (visible_px - left).min(width)
+    } else {
+        width
+    };
+    if view_end <= view_start {
+        return ticks;
+    }
+
+    let first = (view_start / STEP).floor() * STEP;
+    let mut x = first;
+    let mut count = 0;
+    while x < view_end && count < MAX_TICKS {
+        if x >= 0.0 {
+            ticks = ticks.child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(3.0))
+                    .bottom(px(0.0))
+                    .w(px(1.0))
+                    .bg(theme.clip_video_edge),
+            );
+            count += 1;
+        }
+        x += STEP;
     }
     ticks
 }

@@ -62,6 +62,8 @@ pub enum Modal {
     NewProject,
     ProjectSettings,
     Export,
+    Recovery,
+    ConfirmQuit,
 }
 
 /// 项目表单的用途：新建或修改当前项目。
@@ -241,6 +243,18 @@ pub fn toast_view(toast: &Toast, theme: &Theme, cx: &mut gpui::Context<Workbench
         )
 }
 
+/// 把原始报错截断成一行（多行 stderr 只保留首行要点），避免面板被英文日志刷屏。
+fn truncate_detail(detail: &str, limit: usize) -> String {
+    let first_line = detail.lines().next().unwrap_or("").trim();
+    let text = if first_line.is_empty() { detail.trim() } else { first_line };
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(limit).collect();
+    truncated.push('…');
+    truncated
+}
+
 /// 渲染模态面板。
 pub fn modal_view(
     modal: Modal,
@@ -269,6 +283,8 @@ pub fn modal_view(
         Modal::NewProject => "新建项目",
         Modal::ProjectSettings => "项目设置",
         Modal::Export => "导出视频",
+        Modal::Recovery => "恢复自动保存",
+        Modal::ConfirmQuit => "退出 FrameTale",
     };
 
     let mut card = div()
@@ -336,6 +352,8 @@ pub fn modal_view(
             ))
         }
         Modal::Export => card = card.child(export_body(state, theme, cx)),
+        Modal::Recovery => card = card.child(recovery_body(state, theme, cx)),
+        Modal::ConfirmQuit => card = card.child(confirm_quit_body(state, theme)),
     }
 
     // 表单类模态使用「取消 / 确认」，导出面板自带操作按钮，其余为单个关闭按钮
@@ -383,6 +401,45 @@ pub fn modal_view(
         );
     } else if modal == Modal::Export {
         // 导出面板的按钮在内容区，随任务状态变化。
+    } else if modal == Modal::ConfirmQuit {
+        card = card.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    text_button("quit-cancel", theme, "取消", None, ButtonVariant::Ghost, true)
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.close_modal(cx);
+                        })),
+                )
+                .child(
+                    text_button(
+                        "quit-discard",
+                        theme,
+                        "不保存退出",
+                        None,
+                        ButtonVariant::Secondary,
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.confirm_quit_discard(cx);
+                    })),
+                )
+                .child(
+                    text_button(
+                        "quit-save",
+                        theme,
+                        "保存并退出",
+                        Some(Icon::Save),
+                        ButtonVariant::Primary,
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.confirm_quit_save(cx);
+                    })),
+                ),
+        );
     } else {
         card = card.child(div().flex().justify_end().child(
             text_button("modal-ok", theme, "关闭", None, ButtonVariant::Ghost, true).on_click(
@@ -394,6 +451,164 @@ pub fn modal_view(
     }
 
     div().absolute().inset_0().child(backdrop).child(card)
+}
+
+/// 自动保存恢复面板：列出可恢复的自动保存，逐项提供「恢复 / 丢弃」。
+fn recovery_body(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
+    let mut body = div().flex().flex_col().gap(px(10.0)).w_full();
+
+    let intro = if state.crashed_last_run {
+        "上次运行没有正常退出。以下自动保存可以恢复，恢复后请立即另存为正式项目。"
+    } else {
+        "以下是本机保留的自动保存副本。恢复后不会覆盖项目主文件，需要你另存确认。"
+    };
+    body = body.child(
+        div()
+            .text_size(px(12.0))
+            .text_color(theme.text_secondary)
+            .child(intro),
+    );
+
+    if state.recovery.is_empty() {
+        return body.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .w_full()
+                .py(px(32.0))
+                .rounded(px(radius::PANEL))
+                .border_1()
+                .border_dashed()
+                .border_color(theme.border)
+                .child(icon(Icon::Clock, 22.0, theme.text_disabled))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child("没有可恢复的自动保存"),
+                ),
+        );
+    }
+
+    for entry in &state.recovery {
+        let item = entry.clone();
+        let discard = entry.clone();
+        let source = entry
+            .project_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|| "（未保存过的新项目）".to_string());
+        let source_hint = if entry.source_is_newer() {
+            // 项目主文件比自动保存新：恢复前必须先提醒，避免用旧内容覆盖新进度。
+            format!("{source}（项目文件已比这份自动保存更新）")
+        } else if entry.source_exists() {
+            source
+        } else if entry.project_path.is_some() {
+            format!("{source}（原文件已不在这里）")
+        } else {
+            source
+        };
+
+        let restore_button = small_button(
+            crate::ui::widgets::element_id("recovery-restore", entry.project_id),
+            theme,
+            "恢复",
+            Some(Icon::Reset),
+            true,
+        )
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.restore_autosave(item.clone(), cx);
+        }));
+
+        let discard_button = small_button(
+            crate::ui::widgets::element_id("recovery-discard", entry.project_id),
+            theme,
+            "丢弃",
+            None,
+            true,
+        )
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.discard_autosave(discard.clone(), cx);
+        }));
+
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .p(px(10.0))
+                .w_full()
+                .rounded(px(radius::CONTROL))
+                .bg(theme.bg_panel_2)
+                .border_1()
+                .border_color(theme.border)
+                .child(icon(Icon::Clock, 16.0, theme.accent))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .truncate()
+                                .child(entry.project_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.0))
+                                .text_color(theme.text_disabled)
+                                .truncate()
+                                .child(format!(
+                                    "{} · {}",
+                                    crate::utils::clock::format_relative_time(entry.saved_at_ms),
+                                    source_hint
+                                )),
+                        ),
+                )
+                .child(restore_button)
+                .child(discard_button),
+        );
+    }
+
+    body
+}
+
+/// 退出前确认：未保存的修改会丢失。
+fn confirm_quit_body(state: &AppState, theme: &Theme) -> Div {
+    let name = state.project.name.clone();
+    let clips: usize = state
+        .timeline
+        .tracks
+        .iter()
+        .map(|track| track.clips.len())
+        .sum();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(theme.text_primary)
+                .child(format!("「{name}」还有未保存的修改")),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child(format!(
+                    "当前时间线有 {clips} 个片段。选择「保存并退出」会先写入项目文件；选择「不保存退出」会丢弃这些修改。"
+                )),
+        )
 }
 
 /// 最近打开项目列表。
@@ -668,6 +883,11 @@ fn about_body(state: &AppState, theme: &Theme) -> Div {
         .as_ref()
         .map(|probe| probe.path.to_string_lossy().to_string())
         .unwrap_or_else(|| "未检测到（可在 PATH 或程序目录放置 ffprobe.exe）".to_string());
+    let ffmpeg = state
+        .ffmpeg
+        .as_ref()
+        .map(|binary| binary.path.to_string_lossy().to_string())
+        .unwrap_or_else(|| "未检测到（可在 PATH 或程序目录放置 ffmpeg.exe）".to_string());
 
     div()
         .flex()
@@ -688,14 +908,14 @@ fn about_body(state: &AppState, theme: &Theme) -> Div {
                                 .text_size(px(18.0))
                                 .font_weight(weight::SEMIBOLD)
                                 .text_color(theme.text_primary)
-                                .child("帧语 FrameTale"),
+                                .child("FrameTale 帧语"),
                         )
                         .child(
                             div()
                                 .font_family(FONT_MONO)
                                 .text_size(px(10.0))
                                 .text_color(theme.accent)
-                                .child("EVERY FRAME TELLS A STORY."),
+                                .child("FRAMETALE VIDEO EDITOR"),
                         ),
                 ),
         )
@@ -703,24 +923,37 @@ fn about_body(state: &AppState, theme: &Theme) -> Div {
             div()
                 .text_size(px(12.0))
                 .text_color(theme.text_secondary)
-                .child("Modern Desktop Video Editor · 面向普通用户与个人创作者的轻量级视频编辑器"),
+                .child("Windows 桌面视频剪辑软件 · Modern Desktop Video Editor"),
         )
         .child(divider(theme))
-        .child(info_row(theme, "版本", env!("CARGO_PKG_VERSION")))
+        .child(info_row(
+            theme,
+            "版本",
+            &format!(
+                "{} · {}",
+                env!("CARGO_PKG_VERSION"),
+                if cfg!(debug_assertions) {
+                    "调试构建"
+                } else {
+                    "正式发布构建"
+                }
+            ),
+        ))
         .child(info_row(
             theme,
             "界面框架",
             "GPUI 0.3.0（原生 GPU 渲染，无 WebView）",
         ))
         .child(info_row(theme, "技术栈", "Rust · Tokio · Serde · tracing"))
-        .child(info_row(theme, "元数据", "FFprobe（外部可执行文件）"))
         .child(info_row(theme, "ffprobe 路径", &ffprobe))
+        .child(info_row(theme, "ffmpeg 路径", &ffmpeg))
         .child(
             div()
                 .text_size(px(11.0))
                 .text_color(theme.text_disabled)
-                .child("当前版本完成界面与基础架构；片段剪辑、预览解码与导出将在后续阶段接入。"),
+                .child("FFmpeg / FFprobe 作为外部程序调用，未打包进本软件；分发与商用请遵守其 LGPL / GPL 许可。"),
         )
+        .child(info_row(theme, "许可", "FrameTale 本体：MIT"))
 }
 
 fn project_info_body(state: &AppState, theme: &Theme) -> Div {
@@ -997,34 +1230,42 @@ fn export_settings_body(state: &AppState, theme: &Theme, cx: &mut gpui::Context<
 
     let mut body = div().flex().flex_col().gap(px(10.0)).child(summary);
 
-    // 提前按导出语义构建渲染计划：能发现素材缺失 / 占位素材等问题，
-    // 也能把画面层与混音规模如实展示出来。
-    match crate::engine::render_plan::build(&state.project.settings, &state.media, &state.timeline)
-    {
-        Ok(plan) => {
-            let layers = plan
-                .layers
-                .iter()
-                .map(|layer| format!("{}({})", layer.track_name, layer.clips.len()))
-                .collect::<Vec<_>>()
-                .join(" · ");
+    // 摘要由后台计算并缓存在 `ExportState` 里：面板重绘不再重建渲染计划
+    // （1 万片段的计划构建约 0.4 秒，逐帧重建会让界面直接卡住）。
+    match (&state.export.summary, state.export.summary_pending) {
+        (Some(summary), _) => {
+            if let Some(error) = &summary.error {
+                body = body.child(status_row(
+                    theme,
+                    &format!("当前时间线无法导出：{error}"),
+                    theme.warning,
+                ));
+            } else {
+                let stale = if summary.edit_seq == state.edit_seq {
+                    ""
+                } else {
+                    " · 时间线已变化，开始导出时会重新分析"
+                };
+                body = body.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(theme.text_disabled)
+                        .child(format!(
+                            "画面层（底 → 顶）：{} · 混合音频 {} 段 · 总时长 {}{stale}",
+                            summary.layers,
+                            summary.audio_segments,
+                            format_clock(summary.duration_ms)
+                        )),
+                );
+            }
+        }
+        (None, _) => {
             body = body.child(
                 div()
                     .text_size(px(10.0))
                     .text_color(theme.text_disabled)
-                    .child(format!(
-                        "画面层（底 → 顶）：{layers} · 混合音频 {} 段 · 总时长 {}",
-                        plan.audio.len(),
-                        format_clock(plan.duration_ms)
-                    )),
+                    .child("正在分析时间线…"),
             );
-        }
-        Err(error) => {
-            body = body.child(status_row(
-                theme,
-                &format!("当前时间线无法导出：{error}"),
-                theme.warning,
-            ));
         }
     }
 
@@ -1035,12 +1276,18 @@ fn export_settings_body(state: &AppState, theme: &Theme, cx: &mut gpui::Context<
         .child(form_section(theme, "编码器", encoder_row))
         .child(form_section(theme, "输出位置", output_row));
 
-    // 不可用的硬件编码器附上真实原因，便于排查驱动 / 显卡问题。
+    // 不可用的硬件编码器附上原因：先给中文结论，再附截断后的原始报错（便于排查驱动）。
     if let Some(probes) = &export.probes {
         let failed: Vec<String> = probes
             .iter()
             .filter(|probe| !probe.usable && probe.encoder.is_hardware())
-            .map(|probe| format!("{}：{}", probe.encoder.label(), probe.detail))
+            .map(|probe| {
+                format!(
+                    "{}：当前环境不可用（{}）",
+                    probe.encoder.label(),
+                    truncate_detail(&probe.detail, 80)
+                )
+            })
             .collect();
         if !failed.is_empty() {
             body = body.child(

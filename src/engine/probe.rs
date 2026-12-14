@@ -40,7 +40,15 @@ impl Ffprobe {
         let mut candidates: Vec<PathBuf> = Vec::new();
 
         if let Some(from_env) = std::env::var_os("FRAMETALE_FFPROBE") {
-            candidates.push(PathBuf::from(from_env));
+            let path = PathBuf::from(from_env);
+            if path.is_file() {
+                candidates.push(path);
+            } else {
+                tracing::warn!(
+                    path = %path.display(),
+                    "FRAMETALE_FFPROBE 指向的文件不存在，将回退到自动查找"
+                );
+            }
         }
 
         if let Ok(exe) = std::env::current_exe() {

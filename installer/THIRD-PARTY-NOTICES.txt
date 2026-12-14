@@ -1,0 +1,40 @@
+FrameTale Video Editor — 第三方组件与许可说明
+==============================================
+
+FrameTale 本体以 MIT 许可发布（见程序目录 LICENSE）。
+下列第三方组件随程序一起分发或作为外部程序调用。
+
+一、随程序静态链接（Rust 依赖）
+--------------------------------
+GPUI 0.3.0 / gpui_platform          Apache-2.0
+image 0.25                          MIT OR Apache-2.0
+rfd 0.15                            MIT
+tokio 1.x                           MIT
+serde / serde_json                  MIT OR Apache-2.0
+uuid 1.x                            Apache-2.0 OR MIT
+tracing / tracing-subscriber        MIT
+
+这些库仅以编译后的目标代码形式存在于 FrameTale.exe 中，
+完整许可文本可从各自上游仓库获取。
+
+二、外部程序依赖（不随本软件打包）
+----------------------------------
+FFmpeg / FFprobe
+  用途：媒体元数据探测、缩略图抽取、预览解码、导出编码与结果校验。
+  分发方式：FrameTale 不附带 FFmpeg 二进制，需用户自行安装；
+            程序仅通过命令行调用，属于独立进程调用。
+  许可：取决于所使用的构建版本
+        - 未启用 GPL 组件（如 libx264 之外的 GPL 编码器）的构建为 LGPL v2.1+
+        - 启用 GPL 组件（例如 gyan.dev 的 full/gpl 构建）的构建为 GPL v2+
+  请注意：若你分发包含 GPL 构建 FFmpeg 的整包，需要同时遵守 GPL 的
+            源码提供等义务；商用分发建议使用 LGPL 构建并单独提供 FFmpeg。
+  来源：https://ffmpeg.org/legal.html
+
+三、字体
+--------
+界面使用 Windows 系统自带的 Segoe UI Variable / Cascadia Mono / Consolas，
+不随程序分发任何字体文件。
+
+四、图标
+--------
+应用图标（assets/app.ico）由 FrameTale 项目自行绘制，随本软件以 MIT 许可提供。

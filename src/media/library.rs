@@ -129,6 +129,10 @@ pub fn render(
         .min_h_0()
         .overflow_y_scroll();
 
+    if state.importing > 0 {
+        list = list.child(loading_row(state.importing, theme));
+    }
+
     if assets.is_empty() {
         list = list.child(empty_state(&query, theme, cx));
     } else {
@@ -142,7 +146,9 @@ pub fn render(
 
     let total = assets.len();
     let missing = state.media.missing_count();
-    let footer_text = if query.trim().is_empty() {
+    let footer_text = if state.importing > 0 {
+        format!("正在导入 {} 个文件…", state.importing)
+    } else if query.trim().is_empty() {
         format!("共 {total} 项素材")
     } else {
         format!("筛选出 {total} 项素材")
@@ -206,7 +212,7 @@ fn asset_card(
         .justify_center();
 
     match asset.thumbnail.as_ref() {
-        Some(path) if path.is_file() => {
+        Some(path) => {
             thumb = thumb.child(
                 img(path.clone())
                     .w_full()
@@ -332,6 +338,40 @@ fn asset_card(
     }
 
     card
+}
+
+/// 导入进行中的提示行（真实反映后台探测进度，不是假动画）。
+fn loading_row(count: usize, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .w_full()
+        .mb(px(8.0))
+        .p(px(8.0))
+        .rounded(px(radius::CONTROL))
+        .bg(theme.bg_panel_2)
+        .border_1()
+        .border_color(theme.border)
+        .child(icon(Icon::Clock, 14.0, theme.accent))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_primary)
+                        .child(format!("正在导入 {count} 个文件")),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(theme.text_disabled)
+                        .child("正在用 FFprobe 读取元数据，完成后自动出现在素材列表"),
+                ),
+        )
 }
 
 fn thumb_tint(kind: MediaKind) -> gpui::Rgba {

@@ -11,10 +11,12 @@
 # ── 本地运行产物 ──────────────────────────────────────────────
 # 日志（如 cargo run > run.log）
 *.log
-# 应用保存的工程文件，以及原子写入过程中的临时文件（见 src/project/persistence.rs）
+# 应用保存的工程文件，以及同目录下的备份与原子写入临时文件（见 src/project/persistence.rs）
+# 备份：<项目>.frametale.bak；临时文件：<项目>.frametale.<进程号>.tmp
 *.frametale
-*.frametale.tmp
-# 本地放置的 ffprobe.exe 等外部工具（程序会在 ./tools 下查找）
+*.frametale.bak
+*.frametale.*.tmp
+# 本地放置的 ffprobe.exe / ffmpeg.exe 等外部工具（程序会在 ./tools 下查找）
 /tools/
 
 # ── 开发辅助 ──────────────────────────────────────────────────
@@ -27,3 +29,4 @@
 .vscode/
 Thumbs.db
 desktop.ini
+.DS_Store

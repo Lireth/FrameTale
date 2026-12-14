@@ -17,6 +17,20 @@ pub fn format_timestamp(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
 }
 
+/// 相对时间描述（`刚刚` / `3 分钟前` / `2 小时前` / `3 天前`）。
+///
+/// 用于自动保存恢复等场景：不依赖时区换算，也不需要在界面里解释 UTC。
+pub fn format_relative_time(ms: u64) -> String {
+    let now = now_ms();
+    let elapsed = now.saturating_sub(ms);
+    match elapsed {
+        0..=59_999 => "刚刚".to_string(),
+        60_000..=3_599_999 => format!("{} 分钟前", elapsed / 60_000),
+        3_600_000..=86_399_999 => format!("{} 小时前", elapsed / 3_600_000),
+        _ => format!("{} 天前", elapsed / 86_400_000),
+    }
+}
+
 /// Howard Hinnant 的 `civil_from_days` 算法，避免引入日期库。
 fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     let z = days_since_epoch + 719_468;
@@ -39,5 +53,16 @@ mod tests {
     fn formats_epoch() {
         assert_eq!(format_timestamp(0), "1970-01-01 00:00");
         assert_eq!(format_timestamp(1_700_000_000_000), "2023-11-14 22:13");
+    }
+
+    #[test]
+    fn relative_time_scales() {
+        let now = now_ms();
+        assert_eq!(format_relative_time(now), "刚刚");
+        assert_eq!(format_relative_time(now - 5 * 60_000), "5 分钟前");
+        assert_eq!(format_relative_time(now - 3 * 3_600_000), "3 小时前");
+        assert_eq!(format_relative_time(now - 2 * 86_400_000), "2 天前");
+        // 未来时间（时钟回拨）不应出现负数
+        assert_eq!(format_relative_time(now + 60_000), "刚刚");
     }
 }

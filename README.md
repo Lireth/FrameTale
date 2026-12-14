@@ -6,7 +6,9 @@
 
 FrameTale 是一款原生 Windows 桌面视频剪辑软件，使用 **Rust + GPUI** 构建，全程 GPU 渲染，不使用 Electron、WebView 或任何网页技术实现界面。
 
-`v0.1.0` · `Windows 10/11 x64` · `Rust 1.90+` · `GPUI 0.3.0` · `MIT`
+`v1.0.0` · `Windows 10/11 x64` · `Rust 1.90+` · `GPUI 0.3.0` · `MIT`
+
+**交付文档**：[功能清单](docs/软件功能清单.md) · [工程架构](docs/工程架构说明.md) · [性能与测试报告](docs/测试报告.md) · [已知问题](docs/已知问题清单.md) · [用户使用说明](docs/用户使用说明.md)
 
 ---
 
@@ -31,12 +33,14 @@ FrameTale 是一款原生 Windows 桌面视频剪辑软件，使用 **Rust + GPU
 
 ## 项目状态
 
-当前版本完成 **第一版可用的剪辑闭环**：导入素材 → 多片段 / 多轨道编辑 → 按时间线语义合成画面与声音 → FFmpeg 导出 MP4 → FFprobe 校验结果。
+**v1.0.0 正式发布版**：导入 → 多片段 / 多轨编辑 → 实时预览 → 保存 / 重开 → 导出 MP4 → 结果校验 的完整闭环，
+已通过真实媒体验收、GUI 全流程验收与安装/卸载验收（详见 [测试报告](docs/测试报告.md)）。
 
 - 预览与导出共用 `engine/render_plan.rs` 的时间线语义（片段位置、入点、出点、层级与音频规则），不存在两套换算。
 - 每个命令在 `core/commands.rs` 中登记真实可用性（可用 / 禁用并附原因 / 未实现并附原因），界面不会把未实现能力显示为成功。
 - 文件读写、媒体探测、导出与校验都是真实实现，失败时返回错误并如实提示。
-- 尚未接入的完整多轨 GPU 预览合成、音频播放与画面变换已在界面中明确标注。
+- 可靠性：原子保存 + `.bak` 备份 + 项目结构体检 + 自动保存 + 崩溃恢复 + 未保存退出确认。
+- 尚未接入的音频播放、多轨合成预览与画面变换已在界面与文档中明确标注。
 
 ## 功能
 
@@ -56,18 +60,19 @@ FrameTale 是一款原生 Windows 桌面视频剪辑软件，使用 **Rust + GPU
 | 硬件编码 | 真实编码检测 NVIDIA NVENC / AMD AMF / Intel QSV，优先硬件，初始化失败自动回退 libx264 |
 | 导出任务 | 实时进度、已处理时长、速度与帧数、任务阶段、取消、错误提示、临时文件清理 |
 | 结果校验 | FFprobe 检查文件存在、视频流、音频流、音频参数、分辨率、帧率与时长，逐项展示通过 / 未通过 |
-| 状态栏 | 项目保存状态、缓存状态、ffprobe 检测状态、解码方式、导出进度、播放头、运行时长、画幅 |
-| 项目 | 新建、打开、保存、另存为（JSON + 临时文件原子替换）、示例项目、撤销 / 重做（64 步快照） |
-| 快捷键 | Ctrl+N/O/S/I/E、Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y、Ctrl+F、空格、方向键、Delete、Ctrl B 分割、Ctrl+=/-/0、Esc |
-| 辅助 | 关于、项目信息、快捷键一览、Toast 提示 |
+| 状态栏 | 项目保存状态（含保存中 / 打开中 / 自动保存时间）、缩略图缓存、ffprobe 状态、解码方式与帧缓存、导出进度、缺失素材、播放头、运行时长、版本、画幅 |
+| 项目 | 新建、打开（后台读取）、保存 / 另存为（后台写 + 原子替换）、示例项目、撤销 / 重做（64 步 + 48MB 预算） |
+| 可靠性 | 自动保存（独立目录）、崩溃恢复面板、`.bak` 回退、项目结构体检修复、未保存退出确认、素材缺失提示 |
+| 快捷键 | Ctrl+N/O/S/Shift+S/I/E、Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y、Ctrl+C/V/D/B、Ctrl+Shift+N 吸附、Ctrl+F、空格、方向键、Delete、Ctrl+=/-/0、Esc |
+| 发布 | 内嵌图标与版本信息、单文件安装程序、免安装 ZIP、按用户安装 / 卸载、`.frametale` 文件关联 |
 
 ### 尚未实现（界面中已明确标注）
 
-- 多轨 GPU 合成预览（预览当前显示最上层可见画面，导出会完整合成所有轨道）
 - 音频播放与音画同步
+- 多轨 GPU 合成预览（预览显示最上层可见画面，导出会完整合成所有轨道）
 - 片段画面变换与关键帧、转场、字幕
-- 项目参数任意编辑（分辨率 / 帧率 / 采样率）
-- 渲染缓存与代理媒体
+- 代理媒体与后台导出队列
+- 导出码率控制策略（CBR / VBR / 双遍）
 
 后续计划见 [DEVELOPMENT.md](DEVELOPMENT.md) 第 15 节「下一步计划」。
 
@@ -103,8 +108,23 @@ cargo run
 # 载入示例项目（素材为示例占位数据，便于查看界面）
 cargo run -- --sample
 
-# 发布构建，产物：target\release\frametale.exe
+# 发布构建，产物：target\release\FrameTale.exe
 cargo build --release
+
+# 打包：免安装 ZIP + 单文件安装程序
+powershell -ExecutionPolicy Bypass -File installer\build-package.ps1
+```
+
+安装包产物（`target\package\`）：
+
+- `FrameTaleSetup-1.0.0.exe`：单文件安装程序（按用户安装，无需管理员权限）
+- `FrameTale-1.0.0-win64.zip`：免安装压缩包（解压后双击 `install.cmd`）
+
+端到端自检（在真实应用进程里跑完整流程并输出 JSON 报告）：
+
+```powershell
+target\release\FrameTale.exe --self-test D:\out\report.json `
+    --self-test-media D:\素材 --self-test-export D:\out\test.mp4
 ```
 
 依赖下载较慢时，仓库内已提供可选镜像配置 `.cargo/config.toml`（只替换下载地址，不改变 `Cargo.lock` 的包身份与校验和）；网络正常时可以直接删除该文件。首次构建需要编译 GPUI 及其全部依赖。
@@ -123,7 +143,7 @@ cargo run
 | `cargo check --all-targets` | 类型检查 |
 | `cargo build` | 调试构建 |
 | `cargo run` | 运行 |
-| `cargo test` | 单元测试（121 项） |
+| `cargo test` | 单元测试（133 项） |
 | `cargo clippy --all-targets` | 静态检查 |
 | `cargo fmt` | 格式化 |
 
@@ -131,20 +151,24 @@ cargo run
 
 ```
 src/
-├── main.rs              入口：日志初始化 + 启动窗口
-├── app.rs               应用引导：主题、快捷键、主窗口
+├── main.rs              入口：日志（控制台 + 文件）、启动窗口
+├── app.rs               应用引导：主题、快捷键、主窗口、退出清理
 ├── core/                主题系统、图标、命令管理、全局状态、撤销历史
-├── project/             项目模型与持久化（JSON 文档）
-├── timeline/            时间线模型与渲染
+├── project/             项目模型、持久化、损坏修复、最近打开
+├── timeline/            时间线模型与渲染（含视口裁剪）
 ├── media/               媒体模型与媒体库面板
 ├── engine/              FFprobe 探测、预览解码、渲染计划、导出管线与校验
-├── services/            项目 / 媒体 / 时间线 / 导出业务流程
-├── ui/                  工作台、导航、预览、属性、状态栏、浮层、通用控件
-└── utils/               时间码、格式化、时钟工具
+├── services/            项目 / 媒体 / 时间线 / 导出 / 自动保存业务流程
+├── ui/                  工作台、导航、预览、属性、状态栏、浮层、通用控件、端到端自检
+└── utils/               时间码、格式化、时钟、路径、性能采样
 assets/
 ├── icons/               内嵌线性图标（SVG 源码，编译期 include_bytes）
+├── app.ico              应用图标（16–256px，多尺寸）
+├── app.rc               Windows 版本信息与图标资源
 └── UI/                  UI/UX 设计参考稿
-.cargo/config.toml       可选：crates.io 镜像配置
+installer/               安装 / 卸载脚本、自解压 stub、打包脚本、第三方许可说明
+docs/                    功能清单、架构说明、测试报告、已知问题、用户使用说明
+build.rs                 调用 rc.exe 把图标与版本信息写进 exe
 ```
 
 依赖方向：`ui → services / engine / core`，`services → project / media / engine`，模型层不依赖 UI。分层规则、命令扩展方式与主题系统详见 [DEVELOPMENT.md](DEVELOPMENT.md)。
@@ -186,25 +210,32 @@ assets/
 
 ## 验证状态
 
+完整数据、截图与失败记录见 [docs/测试报告.md](docs/测试报告.md)。
+
 | 项目 | 结果 |
 | --- | --- |
-| `cargo check --all-targets` | 通过（无警告） |
-| `cargo build` | 通过 |
-| `cargo test` | 121 项测试全部通过 |
-| Windows 原生窗口 | 正常启动（D3D11 渲染，RTX 4060 实测） |
-| 主界面 | 菜单栏 / 媒体库 / 预览 / 属性 / 时间线 / 状态栏 均正常渲染 |
-| 基础交互 | 菜单展开、面板切换、搜索（含中文输入法）、播放推进、轨道开关、撤销 均已实测；裁剪 / 分割 / 拼接 / 音量 / 音视频分离 的模型操作由单元测试覆盖 |
-| 导出闭环 | 3 个真实视频素材（1280×720 / 1920×1080 / 640×480，含音频）多片段 + 叠加 + 分离音频，NVENC 导出 1080p30 MP4，FFprobe 全部校验通过 |
-| 导出产物 | H.264 / AAC / 1920×1080 / 30 fps / 9.5 秒；外部分析帧顺序与混音频率均与时间线一致，PotPlayer 可正常播放 |
+| `cargo check --all-targets` | 通过（0 警告） |
+| `cargo test` | 133 项全部通过 |
+| 真实媒体验收 | 11 个文件导入、缩略图 8 张、项目落盘重开一致 |
+| 真实解码验收 | 1920×1080 · NVDEC 硬解 · 连续三帧只启动一次会话 |
+| 真实导出验收 | NVENC · 1080p30 · FFprobe 八项校验全部通过 |
+| 应用内端到端自检 | 12/12 通过（源码构建与安装版各一次） |
+| GUI 全流程 | 启动 → 新建 → 导入 → 加时间线 → 移动 → 分割 → 预览 → 保存 → 关闭 → 重开 → 导出，截图取证 |
+| 导出结果外部核验 | ffprobe 参数一致、全量解码无错误、抽帧时间码与时间线一致 |
+| 稳定性 | 自动保存、崩溃恢复、素材缺失、项目损坏回退、导出取消、最小窗口 均实测 |
+| 性能 | 1000 片段渲染平均 0.53ms/帧；10000 片段 0.70ms/帧（视口裁剪） |
+| 安装 / 卸载 | 文件、快捷方式、HKCU 卸载项、文件关联 均验证 |
 
-运行环境：Windows 11，rustc 1.100.1，MSVC Build Tools 18，Windows SDK 10.0.26100，FFmpeg 9.1。
+运行环境：Windows 11（26100，150% 缩放），rustc 1.100.1，MSVC Build Tools 18，Windows SDK 10.0.26100，FFmpeg 9.1。
 
-导出验收可通过环境变量复现（见 [DEVELOPMENT.md](DEVELOPMENT.md) 第 11 节）：
+真实媒体/导出/取消验收可通过环境变量复现（见 [DEVELOPMENT.md](DEVELOPMENT.md) 第 13 节）：
 
 ```powershell
-$env:FRAMETALE_EXPORT_FIXTURE = "D:\素材"
-$env:FRAMETALE_EXPORT_OUT = "D:\导出\验收.mp4"
-cargo test export_fixture_end_to_end -- --nocapture
+$env:FRAMETALE_ACCEPTANCE_MEDIA = "D:\素材"
+$env:FRAMETALE_DECODE_FIXTURE   = "D:\素材\片段.mp4"
+$env:FRAMETALE_EXPORT_FIXTURE   = "D:\素材"
+$env:FRAMETALE_CANCEL_FIXTURE   = "D:\素材\片段.mp4"
+cargo test --release -- --nocapture
 ```
 
 ## 常见问题

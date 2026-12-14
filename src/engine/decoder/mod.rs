@@ -49,6 +49,8 @@ const SEEK_QUIET_MS: u64 = 30;
 const SEEK_MAX_SETTLE_MS: u64 = 140;
 /// 同一次解码错误后的重试冷却时间。
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(3);
+/// 空闲多久后释放 ffmpeg 子进程（帧缓存保留，重新取帧会重启会话）。
+const SESSION_IDLE_RELEASE: Duration = Duration::from_secs(8);
 
 /// 一次预览取帧请求。
 #[derive(Clone, Debug)]
@@ -336,15 +338,21 @@ fn worker_loop(ffmpeg: PathBuf, shared: Arc<Shared>, rx: Receiver<Command>) {
     };
     worker.init_advertised();
 
-    while let Ok(command) = rx.recv() {
-        match command {
-            Command::Shutdown => break,
-            Command::Clear => worker.begin_idle(),
-            Command::Request(request) => {
+    loop {
+        match rx.recv_timeout(SESSION_IDLE_RELEASE) {
+            Ok(Command::Shutdown) => break,
+            Ok(Command::Clear) => worker.begin_idle(),
+            Ok(Command::Request(request)) => {
                 if worker.serve(request, &rx) == Control::Shutdown {
                     break;
                 }
             }
+            Err(RecvTimeoutError::Timeout) => {
+                // 长时间没有取帧请求：结束 ffmpeg 子进程，只保留帧缓存。
+                // 这样「打开素材看一眼再放着不动」不会一直占着一个解码进程。
+                worker.release_session();
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     // 释放会话会结束 ffmpeg 子进程。
@@ -376,6 +384,15 @@ impl Worker {
         if let Ok(mut slot) = self.shared.delivered.lock() {
             *slot = None;
         }
+    }
+
+    /// 空闲释放：只关掉子进程，保留帧缓存与最后画面。
+    fn release_session(&mut self) {
+        if self.session.is_some() {
+            tracing::debug!("解码会话空闲，已释放 ffmpeg 子进程");
+        }
+        self.session = None;
+        self.pending = None;
     }
 
     fn is_asset_failed(&self, asset: &std::path::Path) -> bool {

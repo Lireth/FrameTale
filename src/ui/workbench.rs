@@ -35,6 +35,8 @@ use crate::ui::overlays::{self, Modal, ProjectFormMode, Toast};
 use crate::ui::widgets::text_field::TextField;
 use crate::ui::{inspector, nav, preview, status_bar};
 
+mod self_test;
+
 /// 是否使用自绘标题栏（false 时使用 Windows 原生标题栏）。
 pub const CUSTOM_TITLEBAR: bool = true;
 
@@ -114,6 +116,8 @@ pub struct Workbench {
     preview_pump: bool,
     /// 导出进度泵是否在运行。
     export_pump: bool,
+    /// 自动保存泵是否在运行。
+    autosave_pump: bool,
     /// 上一帧的时间，用于按墙钟推进播放头。
     last_tick: Option<Instant>,
     /// 最近一次预览请求对应的帧键。
@@ -123,6 +127,10 @@ pub struct Workbench {
     /// 输入框内容变化时驱动父视图重绘。
     _search_watch: Subscription,
     _form_watch: Subscription,
+    /// 端到端自检配置（`--self-test` 启动参数）。
+    self_test: Option<self_test::SelfTestConfig>,
+    /// 自检是否已经启动（首帧渲染后启动一次）。
+    self_test_started: bool,
 }
 
 impl Workbench {
@@ -177,15 +185,20 @@ impl Workbench {
             drag: TimelineDrag::None,
             preview_pump: false,
             export_pump: false,
+            autosave_pump: false,
             last_tick: None,
             preview_requested_key: None,
             preview_retries: 0,
             _search_watch: search_watch,
             _form_watch: form_watch,
+            self_test: None,
+            self_test_started: false,
         };
 
         workbench.apply_launch_args(cx);
         workbench.ensure_preview_pump(cx);
+        workbench.start_session(cx);
+        workbench.ensure_autosave_pump(cx);
         workbench
     }
 
@@ -199,12 +212,18 @@ impl Workbench {
 
         if let Some(index) = args.iter().position(|arg| arg == "--open") {
             if let Some(path) = args.get(index + 1) {
-                match project_service::open_into(&mut self.state, PathBuf::from(path)) {
-                    Ok(()) => {
-                        tracing::info!(path, "启动时已打开项目");
+                let path = PathBuf::from(path);
+                match project_service::open_into(&mut self.state, path.clone()) {
+                    Ok(applied) => {
+                        tracing::info!(path = %path.display(), "启动时已打开项目");
                         self.schedule_thumbnails(cx);
+                        // 与界面内打开保持一致：缺失 / 备份恢复 / 自动修复都要如实告知。
+                        self.announce_open(path, applied, cx);
                     }
-                    Err(error) => tracing::error!(error = %error, "启动时打开项目失败"),
+                    Err(error) => {
+                        tracing::error!(%error, "启动时打开项目失败");
+                        self.show_toast(Toast::warning("打开项目失败", error), cx);
+                    }
                 }
             }
         }
@@ -220,6 +239,30 @@ impl Workbench {
                 self.import_paths(paths, cx);
             }
         }
+
+        self.apply_self_test_args(&args);
+    }
+
+    /// 解析端到端自检参数（`--self-test` / `--self-test-media` / `--self-test-export`）。
+    fn apply_self_test_args(&mut self, args: &[String]) {
+        let value = |flag: &str| -> Option<PathBuf> {
+            args.iter()
+                .position(|arg| arg == flag)
+                .and_then(|index| args.get(index + 1))
+                .map(PathBuf::from)
+        };
+
+        let Some(report) = value("--self-test") else {
+            return;
+        };
+        self.self_test = Some(self_test::SelfTestConfig {
+            report,
+            media_dir: value("--self-test-media")
+                .unwrap_or_else(|| std::env::temp_dir()),
+            export: value("--self-test-export").unwrap_or_else(|| {
+                std::env::temp_dir().join("frametale-self-test.mp4")
+            }),
+        });
     }
 
     // ------------------------------------------------------------------
@@ -278,8 +321,11 @@ impl Workbench {
                 return;
             }
             CommandId::Quit => {
-                cx.quit();
+                self.request_quit(cx);
                 return;
+            }
+            CommandId::RecoverAutosave => {
+                self.modal = Some(Modal::Recovery);
             }
             CommandId::Undo => {
                 self.drag = TimelineDrag::None;
@@ -379,10 +425,36 @@ impl Workbench {
             CommandId::ZoomIn => self.state.timeline.zoom_in(),
             CommandId::ZoomOut => self.state.timeline.zoom_out(),
             CommandId::ZoomReset => self.state.timeline.zoom_reset(),
+            CommandId::ToggleSnap => {
+                self.state.timeline.snap_enabled = !self.state.timeline.snap_enabled;
+                let enabled = self.state.timeline.snap_enabled;
+                self.show_toast(
+                    Toast::info(
+                        if enabled { "已开启吸附" } else { "已关闭吸附" },
+                        if enabled {
+                            "拖动与裁剪会对齐到 10ms 网格"
+                        } else {
+                            "拖动与裁剪使用精确时间"
+                        },
+                    ),
+                    cx,
+                );
+            }
+            CommandId::TogglePlayback => {
+                self.toggle_playback(window, cx);
+                return;
+            }
+            CommandId::PreviousFrame => {
+                self.step_frame(-1, cx);
+                return;
+            }
+            CommandId::NextFrame => {
+                self.step_frame(1, cx);
+                return;
+            }
             CommandId::AddVideoTrack => self.add_track(TrackKind::Video, cx),
             CommandId::AddAudioTrack => self.add_track(TrackKind::Audio, cx),
             CommandId::RemoveTrack => self.remove_selected_track(cx),
-            CommandId::ToggleSnap => {}
             CommandId::ToggleMediaPanel => {
                 self.state.panes.media = !self.state.panes.media;
             }
@@ -425,13 +497,7 @@ impl Workbench {
     }
 
     fn save_project(&mut self, cx: &mut Context<Self>) {
-        match project_service::save(&mut self.state) {
-            Ok(path) => self.show_toast(
-                Toast::info("已保存项目", path.to_string_lossy().to_string()),
-                cx,
-            ),
-            Err(error) => self.show_toast(Toast::warning("保存失败", error), cx),
-        }
+        self.start_save(None, false, cx);
     }
 
     fn save_project_as(&mut self, cx: &mut Context<Self>) {
@@ -448,12 +514,61 @@ impl Workbench {
             };
 
             this.update(cx, |this, cx| {
-                match project_service::save_to(&mut this.state, path) {
-                    Ok(path) => this.show_toast(
-                        Toast::info("已保存项目", path.to_string_lossy().to_string()),
-                        cx,
-                    ),
-                    Err(error) => this.show_toast(Toast::warning("保存失败", error), cx),
+                this.start_save(Some(path), false, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 后台保存（序列化 + 写盘 + fsync 全部不占用 UI 线程）。
+    ///
+    /// `quit_after` 为真时，保存成功后立即退出应用（「保存并退出」）。
+    fn start_save(&mut self, target: Option<PathBuf>, quit_after: bool, cx: &mut Context<Self>) {
+        if self.state.saving {
+            self.show_toast(Toast::info("正在保存", "上一次保存尚未完成"), cx);
+            return;
+        }
+
+        let edit_seq = self.state.edit_seq;
+        let (path, document, rename) = project_service::prepare_save(&self.state, target);
+        self.state.saving = true;
+        cx.notify();
+
+        let executor = cx.background_executor().clone();
+        let write_path = path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move {
+                    crate::project::persistence::save(&document, &write_path)
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.state.saving = false;
+                match result {
+                    Ok(()) => {
+                        let saved = project_service::complete_save(
+                            &mut this.state,
+                            path,
+                            rename,
+                            edit_seq,
+                        );
+                        let display = saved.to_string_lossy().to_string();
+                        if quit_after {
+                            this.show_toast(Toast::info("已保存项目", display), cx);
+                            this.quit_now(cx);
+                        } else {
+                            this.show_toast(Toast::info("已保存项目", display), cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.show_toast(Toast::warning("保存失败", error), cx);
+                        if quit_after {
+                            this.modal = Some(Modal::ConfirmQuit);
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -475,15 +590,33 @@ impl Workbench {
             };
 
             this.update(cx, |this, cx| {
-                match project_service::open_into(&mut this.state, path.clone()) {
-                    Ok(()) => {
-                        this.show_toast(
-                            Toast::info("已打开项目", path.to_string_lossy().to_string()),
-                            cx,
-                        );
-                        this.schedule_thumbnails(cx);
-                        this.reset_preview(cx);
-                    }
+                this.open_project_path(path, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 后台读取项目并在完成后替换当前状态。
+    fn open_project_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.state.opening {
+            self.show_toast(Toast::info("正在打开项目", "上一次打开尚未完成"), cx);
+            return;
+        }
+
+        self.state.opening = true;
+        let executor = cx.background_executor().clone();
+        let read_path = path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = executor
+                .spawn(async move { project_service::load_for_open(read_path) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.state.opening = false;
+                match loaded {
+                    Ok(loaded) => this.finish_open(loaded, path, cx),
                     Err(error) => this.show_toast(Toast::warning("打开失败", error), cx),
                 }
                 cx.notify();
@@ -491,6 +624,275 @@ impl Workbench {
             .ok();
         })
         .detach();
+    }
+
+    /// 打开成功后的统一处理：应用状态、刷新缩略图、如实提示问题。
+    fn finish_open(
+        &mut self,
+        loaded: project_service::LoadedProject,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let applied = project_service::apply_loaded(&mut self.state, loaded);
+        self.schedule_thumbnails(cx);
+        self.reset_preview(cx);
+        self.announce_open(path, applied, cx);
+    }
+
+    /// 打开项目后用一条提示如实说明结果（备份恢复 / 素材缺失 / 自动修复 / 正常）。
+    fn announce_open(
+        &mut self,
+        path: PathBuf,
+        applied: project_service::AppliedProject,
+        cx: &mut Context<Self>,
+    ) {
+        let display = path.to_string_lossy().to_string();
+        if let Some(warning) = applied.warning {
+            self.show_toast(Toast::warning("已从备份恢复项目", warning), cx);
+            return;
+        }
+        if applied.missing > 0 {
+            self.show_toast(
+                Toast::warning(
+                    "项目已打开，但有素材缺失",
+                    format!(
+                        "{} 个素材的源文件找不到，缺失片段在时间线上以橙色标记；请把文件放回原位置后重新打开项目",
+                        applied.missing
+                    ),
+                ),
+                cx,
+            );
+            return;
+        }
+        if !applied.repairs.is_empty() {
+            let detail = if applied.repairs.len() == 1 {
+                applied.repairs[0].clone()
+            } else {
+                format!(
+                    "{} 处结构问题已自动修复，首个：{}",
+                    applied.repairs.len(),
+                    applied.repairs[0]
+                )
+            };
+            self.show_toast(Toast::warning("项目已打开（自动修复）", detail), cx);
+            return;
+        }
+        self.show_toast(Toast::info("已打开项目", display), cx);
+    }
+
+    /// 退出应用前清理会话标记，避免下次启动误判为崩溃。
+    fn quit_now(&mut self, cx: &mut Context<Self>) {
+        crate::services::autosave::clear_session_marker();
+        cx.quit();
+    }
+
+    /// 请求退出：有未保存修改时先确认。
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.state.dirty {
+            self.modal = Some(Modal::ConfirmQuit);
+            cx.notify();
+            return;
+        }
+        self.quit_now(cx);
+    }
+
+    /// 「保存并退出」：关闭模态后开始保存，成功后自动退出。
+    pub fn confirm_quit_save(&mut self, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.start_save(None, true, cx);
+    }
+
+    /// 「不保存退出」：丢弃未保存内容并退出。
+    pub fn confirm_quit_discard(&mut self, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.quit_now(cx);
+    }
+
+    /// 启动时的会话与恢复检查：后台扫描自动保存目录，不开阻塞 UI。
+    fn start_session(&mut self, cx: &mut Context<Self>) {        let crashed = crate::services::autosave::previous_session_crashed();
+        self.state.crashed_last_run = crashed;
+        crate::services::autosave::mark_session_start();
+
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let entries = executor
+                .spawn(async move {
+                    let mut entries = crate::services::autosave::scan();
+                    crate::services::autosave::purge_stale(&entries);
+                    entries.retain(|entry| entry.document_path.is_file());
+                    entries
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.state.recovery = entries;
+                if this.state.crashed_last_run && !this.state.recovery.is_empty() {
+                    this.modal = Some(Modal::Recovery);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 恢复一份自动保存：后台读取，成功后作为「未保存的项目」载入。
+    pub fn restore_autosave(
+        &mut self,
+        entry: crate::services::autosave::AutosaveEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let executor = cx.background_executor().clone();
+        let read = entry.clone();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = executor
+                .spawn(async move { crate::services::autosave::load(&read) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                match loaded {
+                    Ok(document) => {
+                        this.state.project = document.project;
+                        this.state.project.path = entry.project_path.clone();
+                        this.state.media = document.media;
+                        this.state.timeline = document.timeline;
+                        this.state.selection = Selection::None;
+                        this.state.playing = false;
+                        // 恢复出来的内容还没写回项目文件，必须保持「未保存」。
+                        this.state.dirty = true;
+                        this.state.edit_seq += 1;
+                        this.state.last_saved_at_ms = None;
+                        this.state.history.clear();
+                        this.state.export = crate::core::state::ExportState::default();
+                        crate::services::media_service::restore_thumbnails(
+                            &mut this.state.media.assets,
+                        );
+                        let missing = crate::services::media_service::refresh_missing(
+                            &mut this.state.media,
+                        );
+
+                        this.modal = None;
+                        this.state.recovery.retain(|item| {
+                            item.project_id != entry.project_id
+                        });
+                        this.schedule_thumbnails(cx);
+                        this.reset_preview(cx);
+
+                        let title = "已恢复自动保存";
+                        let mut detail = format!(
+                            "恢复自 {}的自动保存，请另存为正式项目",
+                            crate::utils::clock::format_relative_time(entry.saved_at_ms)
+                        );
+                        if missing > 0 {
+                            detail = format!("{detail}；其中 {missing} 个素材源文件缺失");
+                        }
+                        this.show_toast(Toast::warning(title, detail), cx);
+                    }
+                    Err(error) => {
+                        this.show_toast(Toast::warning("恢复失败", error), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 丢弃一份自动保存。
+    pub fn discard_autosave(
+        &mut self,
+        entry: crate::services::autosave::AutosaveEntry,
+        cx: &mut Context<Self>,
+    ) {
+        crate::services::autosave::discard(entry.project_id);
+        self.state
+            .recovery
+            .retain(|item| item.project_id != entry.project_id);
+        if self.state.recovery.is_empty() {
+            self.modal = None;
+        }
+        self.show_toast(Toast::info("已丢弃自动保存", entry.project_name), cx);
+    }
+
+    /// 自动保存泵：每 5 秒检查一次，满足条件才真正写盘。
+    fn ensure_autosave_pump(&mut self, cx: &mut Context<Self>) {
+        if self.autosave_pump {
+            return;
+        }
+        self.autosave_pump = true;
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let keep_going = this
+                .update(cx, |this, cx| this.autosave_tick(cx))
+                .unwrap_or(false);
+            if !keep_going {
+                this.update(cx, |this, _cx| this.autosave_pump = false).ok();
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// 自动保存判定：有未保存修改、内容已停止变化、距上次自动保存足够久。
+    fn autosave_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        use crate::services::autosave;
+
+        if !self.state.dirty || self.state.saving || self.state.autosave_inflight {
+            return true;
+        }
+        // 空项目（既没有素材也没有片段）没有保存价值。
+        if self.state.media.assets.is_empty() && self.state.timeline.content_duration_ms() == 0 {
+            return true;
+        }
+
+        let now = crate::utils::clock::now_ms();
+        if now.saturating_sub(self.state.project.modified_at_ms) < autosave::AUTOSAVE_QUIET_MS {
+            return true;
+        }
+        if let Some(last) = self.state.autosaved_at_ms {
+            if now.saturating_sub(last) < autosave::AUTOSAVE_INTERVAL_MS {
+                return true;
+            }
+        }
+
+        let document = crate::project::persistence::build_document(
+            &self.state.project,
+            &self.state.media,
+            &self.state.timeline,
+        );
+
+        self.state.autosave_inflight = true;
+        let executor = cx.background_executor().clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move { autosave::write_document(&document) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.state.autosave_inflight = false;
+                match result {
+                    Ok(entry) => {
+                        this.state.autosaved_at_ms = Some(entry.saved_at_ms);
+                        this.state.autosave_error = None;
+                        this.state.crashed_last_run = false;
+                        tracing::debug!(path = %entry.document_path.display(), "已自动保存");
+                    }
+                    Err(error) => {
+                        this.state.autosave_error = Some(error.clone());
+                        tracing::warn!(%error, "自动保存失败");
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+
+        true
     }
 
     // ------------------------------------------------------------------
@@ -599,18 +1001,8 @@ impl Workbench {
 
     /// 从最近打开列表中打开项目。
     pub fn open_recent_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        match project_service::open_into(&mut self.state, path.clone()) {
-            Ok(()) => {
-                self.modal = None;
-                self.show_toast(
-                    Toast::info("已打开项目", path.to_string_lossy().to_string()),
-                    cx,
-                );
-                self.schedule_thumbnails(cx);
-            }
-            Err(error) => self.show_toast(Toast::warning("打开失败", error), cx),
-        }
-        cx.notify();
+        self.modal = None;
+        self.open_project_path(path, cx);
     }
 
     // ------------------------------------------------------------------
@@ -644,6 +1036,10 @@ impl Workbench {
         let existing = self.state.media.source_keys();
         let executor = cx.background_executor().clone();
 
+        self.state.import_total = paths.len();
+        self.state.importing = paths.len();
+        cx.notify();
+
         cx.spawn(async move |this, cx| {
             let outcome = executor
                 .spawn(async move {
@@ -652,6 +1048,8 @@ impl Workbench {
                 .await;
 
             this.update(cx, |this, cx| {
+                this.state.importing = 0;
+                this.state.import_total = 0;
                 this.apply_import(outcome, cx);
             })
             .ok();
@@ -910,7 +1308,42 @@ impl Workbench {
         }
         self.modal = Some(Modal::Export);
         self.ensure_encoder_detection(cx);
+        self.ensure_export_summary(cx);
         cx.notify();
+    }
+
+    /// 后台生成导出面板的时间线摘要（编辑过就重新计算）。
+    fn ensure_export_summary(&mut self, cx: &mut Context<Self>) {
+        if self.state.export.summary_pending {
+            return;
+        }
+        let edit_seq = self.state.edit_seq;
+        if let Some(summary) = &self.state.export.summary {
+            if summary.edit_seq == edit_seq {
+                return;
+            }
+        }
+
+        self.state.export.summary_pending = true;
+        let settings = self.state.project.settings.clone();
+        let media = self.state.media.clone();
+        let timeline = self.state.timeline.clone();
+        let executor = cx.background_executor().clone();
+
+        cx.spawn(async move |this, cx| {
+            let summary = executor
+                .spawn(async move {
+                    export_service::summarize(&settings, &media, &timeline, edit_seq)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.state.export.summary_pending = false;
+                this.state.export.summary = Some(summary);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 后台检测可用编码器（真实编码验证，结果会缓存）。
@@ -1024,21 +1457,6 @@ impl Workbench {
         let output = export_service::ensure_mp4_extension(output);
         self.state.export.output = Some(output.clone());
 
-        let plan = match render_plan::build(
-            &self.state.project.settings,
-            &self.state.media,
-            &self.state.timeline,
-        ) {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.state.export.error = Some(error.clone());
-                self.state.export.progress.stage = ExportStage::Failed;
-                self.show_toast(Toast::warning("无法导出", error), cx);
-                cx.notify();
-                return;
-            }
-        };
-
         if output.exists() && !self.state.export.overwrite_armed {
             self.state.export.overwrite_armed = true;
             self.state.export.error = Some(format!(
@@ -1057,39 +1475,59 @@ impl Workbench {
             return;
         }
 
-        let request = ExportRequest {
-            plan,
-            settings,
-            output,
-            allow_overwrite: self.state.export.overwrite_armed,
-            probes: self.state.export.probes.clone().unwrap_or_default(),
-        };
+        // 渲染计划的构建成本随片段数增长（1 万片段约 0.4 秒），放到后台执行，
+        // 期间面板显示「准备中」，UI 线程不阻塞。
+        let ffprobe = self.state.ffprobe.clone();
+        let probes = self.state.export.probes.clone().unwrap_or_default();
+        let project_settings = self.state.project.settings.clone();
+        let media = self.state.media.clone();
+        let timeline = self.state.timeline.clone();
+        let allow_overwrite = self.state.export.overwrite_armed;
+        let executor = cx.background_executor().clone();
 
-        match job::start(ffmpeg, self.state.ffprobe.clone(), request) {
-            Ok(job) => {
-                self.state.export.job = Some(job);
-                self.state.export.report = None;
-                self.state.export.error = None;
-                self.state.export.overwrite_armed = false;
-                self.state.export.progress = ExportProgress {
-                    stage: ExportStage::Preparing,
-                    total_ms: self.state.timeline.content_duration_ms(),
-                    message: "正在准备渲染任务".to_string(),
-                    ..Default::default()
-                };
-                self.ensure_export_pump(cx);
-                self.show_toast(
-                    Toast::info("开始导出", "已生成时间线渲染任务，正在准备编码"),
-                    cx,
-                );
-            }
-            Err(error) => {
-                self.state.export.overwrite_armed = false;
-                self.state.export.error = Some(error.clone());
-                self.show_toast(Toast::warning("无法启动导出", error), cx);
-            }
-        }
+        self.state.export.error = None;
+        self.state.export.progress.stage = ExportStage::Preparing;
+        self.state.export.progress.total_ms = self.state.timeline.content_duration_ms();
+        self.state.export.progress.message = "正在分析时间线…".to_string();
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move {
+                    let plan = render_plan::build(&project_settings, &media, &timeline)
+                        .map_err(|error| (ExportStage::Preparing, error))?;
+                    job::start(
+                        ffmpeg,
+                        ffprobe,
+                        ExportRequest {
+                            plan,
+                            settings,
+                            output,
+                            allow_overwrite,
+                            probes,
+                        },
+                    )
+                    .map_err(|error| (ExportStage::Preparing, error))
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(job) => {
+                        this.state.export.job = Some(job);
+                        this.ensure_export_pump(cx);
+                    }
+                    Err((stage, error)) => {
+                        this.state.export.progress.stage = stage;
+                        this.state.export.error = Some(error.clone());
+                        this.show_toast(Toast::warning("无法导出", error), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 取消正在运行的导出。
@@ -1114,6 +1552,7 @@ impl Workbench {
         self.state.export.report = None;
         self.state.export.error = None;
         self.state.export.overwrite_armed = false;
+        self.ensure_export_summary(cx);
         cx.notify();
     }
 
@@ -1803,7 +2242,10 @@ impl Workbench {
         if local_x < 0.0 || local_x > width {
             return None;
         }
-        Some(snap_time(self.state.timeline.view_px_to_ms(local_x).max(0)))
+        Some(snap_time(
+            self.state.timeline.view_px_to_ms(local_x).max(0),
+            self.state.timeline.snap_enabled,
+        ))
     }
 
     /// 按下刻度 / 播放头：开始拖动播放头。
@@ -2066,7 +2508,10 @@ impl Workbench {
         }
 
         let clamped_x = local_x.clamp(0.0, width);
-        let pointer_ms = snap_time(self.state.timeline.view_px_to_ms(clamped_x).max(0));
+        let pointer_ms = snap_time(
+            self.state.timeline.view_px_to_ms(clamped_x).max(0),
+            self.state.timeline.snap_enabled,
+        );
 
         let drag = self.drag.clone();
         match drag {
@@ -2397,8 +2842,20 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let render_started = Instant::now();
         let theme = Theme::global(cx).clone();
-        window.set_window_title(&format!("{} · 帧语 FrameTale", self.state.project_title()));
+
+        // 首帧渲染完成后再启动自检：此时视口尺寸、窗口都已稳定。
+        if !self.self_test_started {
+            if let Some(config) = self.self_test.clone() {
+                self.self_test_started = true;
+                self_test::start(config, cx);
+            }
+        }
+        window.set_window_title(&format!(
+            "{} — FrameTale Video Editor",
+            self.state.project_title()
+        ));
 
         let mut middle = div().flex().flex_1().min_h_0().w_full();
         if self.state.panes.media {
@@ -2440,6 +2897,12 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|this, _: &actions::SaveProject, window, cx| {
                 this.dispatch(CommandId::SaveProject, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::SaveProjectAs, window, cx| {
+                this.dispatch(CommandId::SaveProjectAs, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleSnap, window, cx| {
+                this.dispatch(CommandId::ToggleSnap, window, cx);
             }))
             .on_action(cx.listener(|this, _: &actions::ImportMedia, window, cx| {
                 this.dispatch(CommandId::ImportMedia, window, cx);
@@ -2549,6 +3012,7 @@ impl Render for Workbench {
             root = root.child(overlays::toast_view(&toast, &theme, cx));
         }
 
+        crate::utils::perf::record_render(render_started.elapsed());
         root
     }
 }
@@ -2559,6 +3023,11 @@ pub const MIN_WINDOW_WIDTH: f32 = 1120.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 720.0;
 
 /// 时间吸附粒度（毫秒），避免拖拽时出现抖动的小数级位置。
-fn snap_time(ms: i64) -> i64 {
-    (ms / 10) * 10
+/// 关闭吸附后返回原始时间，拖动 / 裁剪使用精确值。
+fn snap_time(ms: i64, enabled: bool) -> i64 {
+    if enabled {
+        (ms / 10) * 10
+    } else {
+        ms
+    }
 }

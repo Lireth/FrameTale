@@ -259,10 +259,11 @@ fn caption_button(
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
         .child(icon(kind, 12.0, icon_color))
-        .on_click(cx.listener(move |_this, _event, window, _cx| match action {
+        .on_click(cx.listener(move |this, _event, window, cx| match action {
             CaptionAction::Minimize => window.minimize_window(),
             CaptionAction::Maximize => window.zoom_window(),
-            CaptionAction::Close => window.remove_window(),
+            // 关闭前先确认未保存的修改，避免直接丢内容。
+            CaptionAction::Close => this.request_quit(cx),
         }))
 }
 

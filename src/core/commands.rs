@@ -52,6 +52,7 @@ pub enum CommandId {
     LoadSampleProject,
     SaveProject,
     SaveProjectAs,
+    RecoverAutosave,
     ImportMedia,
     ExportVideo,
     Quit,
@@ -74,6 +75,9 @@ pub enum CommandId {
     AddAudioTrack,
     RemoveTrack,
     ToggleSnap,
+    TogglePlayback,
+    PreviousFrame,
+    NextFrame,
     ToggleMediaPanel,
     ToggleInspector,
     ToggleTimeline,
@@ -90,6 +94,10 @@ pub enum Availability {
     /// 已实现但当前条件不满足。
     Disabled(&'static str),
     /// 尚未实现。
+    ///
+    /// 保留该分支：新命令先以「未实现 + 原因」上线，界面会如实提示，
+    /// 不会伪装成可用。
+    #[allow(dead_code)]
     NotImplemented(&'static str),
 }
 
@@ -115,6 +123,7 @@ impl CommandId {
             CommandId::LoadSampleProject => "载入示例项目",
             CommandId::SaveProject => "保存项目",
             CommandId::SaveProjectAs => "另存为…",
+            CommandId::RecoverAutosave => "恢复自动保存…",
             CommandId::ImportMedia => "导入素材…",
             CommandId::ExportVideo => "导出视频…",
             CommandId::Quit => "退出帧语",
@@ -136,7 +145,10 @@ impl CommandId {
             CommandId::AddVideoTrack => "添加视频轨道",
             CommandId::AddAudioTrack => "添加音频轨道",
             CommandId::RemoveTrack => "删除选中轨道",
-            CommandId::ToggleSnap => "吸附",
+            CommandId::ToggleSnap => "吸附到 10ms 网格",
+            CommandId::TogglePlayback => "播放 / 暂停",
+            CommandId::PreviousFrame => "上一帧",
+            CommandId::NextFrame => "下一帧",
             CommandId::ToggleMediaPanel => "媒体库",
             CommandId::ToggleInspector => "属性面板",
             CommandId::ToggleTimeline => "时间线",
@@ -166,6 +178,11 @@ impl CommandId {
             CommandId::ZoomIn => Some("Ctrl +"),
             CommandId::ZoomOut => Some("Ctrl -"),
             CommandId::ZoomReset => Some("Ctrl 0"),
+            CommandId::TogglePlayback => Some("Space"),
+            CommandId::PreviousFrame => Some("←"),
+            CommandId::NextFrame => Some("→"),
+            CommandId::ToggleSnap => Some("Ctrl Shift N"),
+            CommandId::Quit => Some("Alt F4"),
             _ => None,
         }
     }
@@ -186,6 +203,20 @@ impl CommandId {
             | CommandId::Shortcuts
             | CommandId::About
             | CommandId::Quit => Availability::Ready,
+            CommandId::RecoverAutosave => {
+                if state.recovery.is_empty() {
+                    Availability::Disabled("没有可恢复的自动保存")
+                } else {
+                    Availability::Ready
+                }
+            }
+            CommandId::TogglePlayback | CommandId::PreviousFrame | CommandId::NextFrame => {
+                if state.timeline.content_duration_ms() > 0 {
+                    Availability::Ready
+                } else {
+                    Availability::Disabled("时间线为空")
+                }
+            }
             CommandId::ExportVideo => {
                 if state.ffmpeg.is_none() {
                     Availability::Disabled("未检测到 ffmpeg，无法导出")
@@ -304,7 +335,7 @@ impl CommandId {
                     Availability::Disabled("先在轨道头选中一条轨道")
                 }
             }
-            CommandId::ToggleSnap => Availability::NotImplemented("吸附将在后续版本接入"),
+            CommandId::ToggleSnap => Availability::Ready,
             CommandId::ToggleMediaPanel => Availability::Ready,
             CommandId::ToggleInspector => Availability::Ready,
             CommandId::ToggleTimeline => Availability::Ready,
@@ -334,6 +365,7 @@ pub fn menu_entries(menu: MenuId) -> &'static [MenuEntry] {
             Separator,
             Command(SaveProject),
             Command(SaveProjectAs),
+            Command(RecoverAutosave),
             Separator,
             Command(ImportMedia),
             Command(ExportVideo),
@@ -357,6 +389,10 @@ pub fn menu_entries(menu: MenuId) -> &'static [MenuEntry] {
         ],
         MenuId::Project => &[Command(ProjectInfo), Command(ProjectSettings)],
         MenuId::Timeline => &[
+            Command(TogglePlayback),
+            Command(PreviousFrame),
+            Command(NextFrame),
+            Separator,
             Command(ZoomIn),
             Command(ZoomOut),
             Command(ZoomReset),
@@ -395,6 +431,10 @@ pub fn shortcuts() -> Vec<CommandId> {
         FocusSearch,
         SplitClip,
         DeleteClip,
+        TogglePlayback,
+        PreviousFrame,
+        NextFrame,
+        ToggleSnap,
         ZoomIn,
         ZoomOut,
         ZoomReset,
