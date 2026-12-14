@@ -3,16 +3,19 @@
 //! 工作台的唯一数据源：项目、媒体库、时间线、选择、播放与历史。
 //! 所有面板只读取这里的数据，通过命令层修改。
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use gpui::RenderImage;
 use uuid::Uuid;
 
 use crate::core::history::{History, Snapshot};
+use crate::engine::decoder::{self, DecoderService, FrameKey};
 use crate::engine::probe::Ffprobe;
 use crate::engine::probe_cache::ProbeCache;
 use crate::engine::thumbnail::Ffmpeg;
-use crate::media::model::MediaLibrary;
+use crate::media::model::{MediaKind, MediaLibrary};
 use crate::project::model::Project;
 use crate::project::recent::RecentProjects;
 use crate::timeline::model::{Clip, ClipboardClip, Timeline, Track};
@@ -86,6 +89,61 @@ impl Default for PanelVisibility {
     }
 }
 
+/// 预览区当前显示的一帧真实画面。
+pub struct PreviewFrame {
+    pub asset_id: Uuid,
+    pub asset_name: String,
+    /// 已解码的 BGRA 图像（可直接交给 GPUI 绘制）。
+    pub image: Arc<RenderImage>,
+    pub width: u32,
+    pub height: u32,
+    /// 该帧在源素材中的时间。
+    pub source_ms: i64,
+    /// 绝对帧序号（项目帧率下的帧网格）。
+    pub frame_index: i64,
+    /// 解码耗时（毫秒）。
+    pub decode_ms: u64,
+    /// 是否来自帧缓存。
+    pub from_cache: bool,
+}
+
+/// 预览播放状态（UI 侧）。
+#[derive(Default)]
+pub struct PreviewState {
+    /// 当前显示的帧。
+    pub frame: Option<PreviewFrame>,
+    /// 预览相关的提示 / 错误（没有画面时的原因）。
+    pub message: Option<String>,
+    /// 已提示过的解码错误序号（避免重复弹提示）。
+    pub last_error_seq: u64,
+    /// 最近一次请求的序号。
+    pub request_id: u64,
+    /// 是否仍在等待某一帧解码完成。
+    pub pending: bool,
+    /// 最近一次发请求的时间，用于超时保护。
+    pub requested_at: Option<Instant>,
+}
+
+/// 播放头处应当显示的预览目标。
+#[derive(Clone, Debug)]
+pub struct PreviewTarget {
+    pub asset_id: Uuid,
+    pub asset_path: PathBuf,
+    pub asset_name: String,
+    pub is_image: bool,
+    /// 源素材内的时间。
+    pub source_ms: i64,
+    /// 输出帧率（千分之一单位）。
+    pub fps_milli: u32,
+    pub codec: Option<String>,
+    pub src_width: u32,
+    pub src_height: u32,
+    /// 期望显示的目标帧序号。
+    pub frame_index: i64,
+    /// 对应的缓存键。
+    pub cache_key: FrameKey,
+}
+
 /// 全局应用状态。
 pub struct AppState {
     pub project: Project,
@@ -111,11 +169,16 @@ pub struct AppState {
     pub clipboard: Vec<ClipboardClip>,
     /// 播放循环令牌，用于保证同一时刻只有一条播放任务。
     pub play_token: u64,
+    /// 视频预览解码服务（独立工作线程 + ffmpeg 子进程）。
+    pub decoder: DecoderService,
+    /// 预览播放状态。
+    pub preview: PreviewState,
 }
 
 impl AppState {
     /// 创建初始状态。
     pub fn new(project: Project, ffprobe: Option<Ffprobe>, ffmpeg: Option<Ffmpeg>) -> Self {
+        let decoder = DecoderService::new(ffmpeg.clone());
         Self {
             project,
             media: MediaLibrary::new(),
@@ -134,6 +197,8 @@ impl AppState {
             thumbnail_pending: 0,
             clipboard: Vec::new(),
             play_token: 0,
+            decoder,
+            preview: PreviewState::default(),
         }
     }
 
@@ -204,11 +269,12 @@ impl AppState {
     /// 播放头所在位置的片段（用于预览信息展示）。
     ///
     /// 优先返回主视频轨道上的片段，其次才是叠加层，符合预览画面的直觉。
+    /// 隐藏的轨道不参与预览。
     pub fn clip_at_playhead(&self) -> Option<(&Track, &Clip)> {
         let playhead = self.timeline.playhead_ms;
         let by_kind = |kind: crate::timeline::model::TrackKind| {
             self.timeline.tracks.iter().find_map(|track| {
-                if track.kind != kind {
+                if track.kind != kind || track.hidden {
                     return None;
                 }
                 track
@@ -221,6 +287,74 @@ impl AppState {
 
         by_kind(crate::timeline::model::TrackKind::Video)
             .or_else(|| by_kind(crate::timeline::model::TrackKind::Overlay))
+    }
+
+    /// 计算播放头处应当显示的预览目标。
+    ///
+    /// 返回 `Err` 时携带的是「这里为什么没有画面」的真实原因，
+    /// 由预览区直接展示，绝不伪造画面。
+    pub fn preview_target(&self) -> Result<PreviewTarget, String> {
+        let Some((_track, clip)) = self.clip_at_playhead() else {
+            return Err(if self.playback_duration_ms() == 0 {
+                "时间线为空 · 导入素材并拖入时间线".to_string()
+            } else {
+                "播放头处没有画面".to_string()
+            });
+        };
+
+        let Some(asset_id) = clip.asset_id else {
+            return Err(format!("「{}」没有关联素材", clip.name));
+        };
+        let Some(asset) = self.media.find(asset_id) else {
+            return Err(format!("「{}」引用的素材已不在媒体库中", clip.name));
+        };
+        if asset.kind == MediaKind::Audio {
+            return Err("音频片段不产生画面".to_string());
+        }
+        if asset.path.as_os_str().is_empty() {
+            return Err(format!("「{}」是示例占位素材，没有本地文件", asset.name));
+        }
+        if asset.missing || !asset.file_exists() {
+            return Err(format!("素材源文件缺失：{}", asset.name));
+        }
+
+        let fps_milli = decoder::fps_milli(self.project.settings.fps);
+        let is_image = asset.kind == MediaKind::Image;
+        let mut source_ms = if is_image {
+            0
+        } else {
+            (clip.source_in_ms + (self.timeline.playhead_ms - clip.start_ms)).max(0)
+        };
+        // 片段尾部正好贴在素材结尾时，播放头可能落在「最后一个帧之后」，
+        // 这里夹到素材末尾前 1ms，保证请求的帧真实存在（否则 ffmpeg 会输出 0 帧）。
+        if !is_image {
+            if let Some(duration) = asset.duration_ms.filter(|duration| *duration > 0) {
+                source_ms = source_ms.min(duration.saturating_sub(1).max(0));
+            }
+        }
+        let (src_width, src_height) = match (asset.width, asset.height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => (width, height),
+            _ => (self.project.settings.width, self.project.settings.height),
+        };
+        let frame_index = if is_image {
+            0
+        } else {
+            decoder::frame_index_at(source_ms, fps_milli)
+        };
+
+        Ok(PreviewTarget {
+            asset_id,
+            asset_path: asset.path.clone(),
+            asset_name: asset.name.clone(),
+            is_image,
+            source_ms,
+            fps_milli,
+            codec: asset.video_codec.clone(),
+            src_width,
+            src_height,
+            frame_index,
+            cache_key: FrameKey::new(asset.path.clone(), fps_milli, frame_index),
+        })
     }
 
     /// 项目名 + 未保存标记。

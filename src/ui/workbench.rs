@@ -15,8 +15,9 @@ use uuid::Uuid;
 use crate::core::actions;
 use crate::core::commands::{Availability, CommandId, MenuId};
 use crate::core::icons::Icon;
-use crate::core::state::{AppState, ClipRef, Selection};
+use crate::core::state::{AppState, ClipRef, PreviewFrame, PreviewState, PreviewTarget, Selection};
 use crate::core::theme::{metrics, Theme, FONT_UI};
+use crate::engine::decoder::{self, FrameKey, Request};
 use crate::engine::playback;
 use crate::engine::probe::Ffprobe;
 use crate::engine::thumbnail::Ffmpeg;
@@ -71,6 +72,8 @@ pub enum TimelineDrag {
         grab_ms: i64,
         changed: bool,
     },
+    /// 拖动预览进度条。
+    Scrub,
     /// 从媒体库拖拽素材到时间线。
     Library {
         asset_id: Uuid,
@@ -99,8 +102,18 @@ pub struct Workbench {
     focus_handle: FocusHandle,
     /// 时间线视口（刻度区域）的窗口坐标，用于把指针位置换算成时间 / 轨道。
     timeline_ruler: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// 预览进度条的窗口坐标。
+    scrub_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// 当前拖拽状态。
     drag: TimelineDrag,
+    /// 预览泵是否在运行（播放或等待解码结果）。
+    preview_pump: bool,
+    /// 上一帧的时间，用于按墙钟推进播放头。
+    last_tick: Option<Instant>,
+    /// 最近一次预览请求对应的帧键。
+    preview_requested_key: Option<FrameKey>,
+    /// 同一帧的重试次数（超时保护）。
+    preview_retries: u32,
     /// 输入框内容变化时驱动父视图重绘。
     _search_watch: Subscription,
     _form_watch: Subscription,
@@ -154,12 +167,18 @@ impl Workbench {
             toast_token: 0,
             focus_handle,
             timeline_ruler: Rc::new(Cell::new(None)),
+            scrub_bounds: Rc::new(Cell::new(None)),
             drag: TimelineDrag::None,
+            preview_pump: false,
+            last_tick: None,
+            preview_requested_key: None,
+            preview_retries: 0,
             _search_watch: search_watch,
             _form_watch: form_watch,
         };
 
         workbench.apply_launch_args(cx);
+        workbench.ensure_preview_pump(cx);
         workbench
     }
 
@@ -352,6 +371,22 @@ impl Workbench {
             }
         }
 
+        // 这些命令可能改变播放头处的画面，需要刷新预览。
+        if matches!(
+            command,
+            CommandId::Undo
+                | CommandId::Redo
+                | CommandId::PasteClips
+                | CommandId::DuplicateClips
+                | CommandId::DeleteClip
+                | CommandId::SplitClip
+                | CommandId::AddVideoTrack
+                | CommandId::AddAudioTrack
+                | CommandId::RemoveTrack
+        ) {
+            self.ensure_preview_pump(cx);
+        }
+
         cx.notify();
     }
 
@@ -413,6 +448,7 @@ impl Workbench {
                             cx,
                         );
                         this.schedule_thumbnails(cx);
+                        this.reset_preview(cx);
                     }
                     Err(error) => this.show_toast(Toast::warning("打开失败", error), cx),
                 }
@@ -484,6 +520,7 @@ impl Workbench {
                 self.form.width = self.state.project.settings.width;
                 self.form.height = self.state.project.settings.height;
                 self.form.fps = self.state.project.settings.fps;
+                self.reset_preview(cx);
                 self.show_toast(
                     Toast::info(
                         "已新建项目",
@@ -502,6 +539,8 @@ impl Workbench {
                 match project_service::apply_settings(&mut self.state, &name, settings) {
                     Ok(()) => {
                         self.modal = None;
+                        // 帧率 / 分辨率变化会改变帧网格与输出尺寸，重新取帧。
+                        self.reset_preview(cx);
                         self.show_toast(
                             Toast::info(
                                 "已更新项目设置",
@@ -974,11 +1013,255 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 相对移动播放头。
-    pub fn seek_by(&mut self, delta_ms: i64, cx: &mut Context<Self>) {
-        let next = self.state.timeline.playhead_ms + delta_ms;
+    /// 逐帧前进 / 后退（按项目帧率对齐到帧网格）。
+    ///
+    /// 直接加减毫秒会累积误差，因此先换算成帧序号再回到时间。
+    pub fn step_frame(&mut self, direction: i32, cx: &mut Context<Self>) {
+        self.state.playing = false;
+        self.state.play_token += 1;
+        let fps = decoder::fps_milli(self.state.project.settings.fps);
+        let next = decoder::step_playhead(self.state.timeline.playhead_ms, direction, fps);
         self.state.timeline.set_playhead_ms(next);
+        self.ensure_preview_pump(cx);
         cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // 预览解码与播放
+    // ------------------------------------------------------------------
+
+    /// 重置预览：切换项目 / 修改项目参数后取消当前解码会话并清空画面。
+    fn reset_preview(&mut self, cx: &mut Context<Self>) {
+        self.state.playing = false;
+        self.state.play_token += 1;
+        self.state.decoder.clear();
+        self.state.preview = PreviewState::default();
+        self.preview_requested_key = None;
+        self.preview_retries = 0;
+        self.ensure_preview_pump(cx);
+        cx.notify();
+    }
+
+    /// 确保预览泵在运行：播放中持续推进播放头，暂停时等待解码结果。
+    fn ensure_preview_pump(&mut self, cx: &mut Context<Self>) {
+        if self.preview_pump {
+            return;
+        }
+        self.preview_pump = true;
+        if self.state.playing {
+            self.last_tick = Some(Instant::now());
+        }
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+
+            let keep_going = this
+                .update(cx, |this, cx| this.preview_tick(cx))
+                .unwrap_or(false);
+            if !keep_going {
+                this.update(cx, |this, _cx| this.preview_pump = false).ok();
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// 预览泵的一帧：推进播放头、取走解码结果、按需提交新的取帧请求。
+    ///
+    /// 返回 `true` 表示还需要继续运行（播放中，或仍在等待解码结果）。
+    fn preview_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+
+        // 1) 播放中按墙钟推进播放头；单次跳变限制在 250ms 内，避免卡顿后画面飞出去。
+        if self.state.playing {
+            let now = Instant::now();
+            let delta = self
+                .last_tick
+                .map(|last| (now - last).as_millis() as i64)
+                .unwrap_or(0);
+            self.last_tick = Some(now);
+
+            let duration = self.state.playback_duration_ms();
+            let step = playback::advance(
+                self.state.timeline.playhead_ms,
+                delta.clamp(0, 250),
+                duration,
+            );
+            let width = self.timeline_width();
+            self.state
+                .timeline
+                .set_playhead_ms_visible(step.playhead_ms, width);
+            self.state.playing = step.playing;
+            if !step.playing {
+                self.last_tick = None;
+            }
+            changed = true;
+        } else {
+            self.last_tick = None;
+        }
+
+        // 2) 解码错误：停止播放并给出明确提示，不继续空转。
+        let status = self.state.decoder.status();
+        if status.error_seq > self.state.preview.last_error_seq {
+            self.state.preview.last_error_seq = status.error_seq;
+            if let Some(error) = status.error.clone() {
+                self.state.preview.message = Some(error.clone());
+                self.state.preview.pending = false;
+                self.state.playing = false;
+                self.show_toast(Toast::warning("预览解码失败", error), cx);
+            }
+            changed = true;
+        }
+
+        // 3) 取走解码结果：只接受「当前素材、且不倒退」的帧。
+        if let Some(delivered) = self.state.decoder.take_delivered() {
+            let target = self.state.preview_target().ok();
+            let accept = match (&target, self.state.playing) {
+                (Some(target), true) => {
+                    // 帧序号是「素材内」的序号，跨素材切换时必须允许序号归零，
+                    // 只有同一素材内才禁止倒退，避免播放时画面闪回。
+                    let previous = self.state.preview.frame.as_ref();
+                    let same_asset = previous
+                        .map(|frame| frame.asset_id == target.asset_id)
+                        .unwrap_or(false);
+                    let current = previous.map(|frame| frame.frame_index).unwrap_or(-1);
+                    delivered.asset == target.asset_path
+                        && (!same_asset || delivered.frame_index >= current)
+                }
+                (Some(target), false) => delivered.asset == target.asset_path,
+                (None, _) => false,
+            };
+
+            if accept {
+                let (asset_id, asset_name) = target
+                    .as_ref()
+                    .map(|target| (target.asset_id, target.asset_name.clone()))
+                    .unwrap_or_default();
+                self.state.preview.frame = Some(PreviewFrame {
+                    asset_id,
+                    asset_name,
+                    image: delivered.image,
+                    width: delivered.width,
+                    height: delivered.height,
+                    source_ms: delivered.source_ms,
+                    frame_index: delivered.frame_index,
+                    decode_ms: delivered.decode_ms,
+                    from_cache: delivered.from_cache,
+                });
+                self.state.preview.message = None;
+                self.preview_retries = 0;
+                if delivered.request_id >= self.state.preview.request_id {
+                    self.state.preview.pending = false;
+                }
+                changed = true;
+            } else if delivered.request_id >= self.state.preview.request_id {
+                // 过期结果：丢弃，但这次请求已经结束。
+                self.state.preview.pending = false;
+                changed = true;
+            }
+        }
+
+        // 4) 按播放头位置提交 / 复用帧。
+        if self.sync_preview_request() {
+            changed = true;
+        }
+
+        if changed {
+            cx.notify();
+        }
+
+        self.state.playing || self.state.preview.pending
+    }
+
+    /// 让预览画面与播放头对齐：优先用缓存，其次提交解码请求。
+    fn sync_preview_request(&mut self) -> bool {
+        let target = match self.state.preview_target() {
+            Ok(target) => target,
+            Err(message) => {
+                let had_content = self.state.preview.frame.is_some() || self.state.preview.pending;
+                let changed =
+                    had_content || self.state.preview.message.as_deref() != Some(message.as_str());
+                if had_content {
+                    // 播放头处没有画面：释放解码会话，别让 ffmpeg 进程空转。
+                    self.state.decoder.clear();
+                    self.preview_requested_key = None;
+                }
+                self.state.preview.pending = false;
+                self.state.preview.frame = None;
+                self.state.preview.message = Some(message);
+                return changed;
+            }
+        };
+
+        // 画面已与播放头一致
+        let displayed = self
+            .state
+            .preview
+            .frame
+            .as_ref()
+            .map(|frame| (frame.asset_id, frame.frame_index));
+        if displayed == Some((target.asset_id, target.frame_index)) {
+            let changed = self.state.preview.pending;
+            self.state.preview.pending = false;
+            return changed;
+        }
+
+        // 缓存命中也交给解码线程统一交付：这样状态栏显示的解码方式始终对应
+        // 「这一帧实际是怎么解出来的」，不会把上一段素材的硬解状态张冠李戴。
+        // 缓存命中在解码线程里是一次哈希查找，不会重新拉起 ffmpeg。
+
+        // 同一帧的请求还在路上（1.2 秒内不重复提交）
+        let same_request = self.preview_requested_key.as_ref() == Some(&target.cache_key);
+        if same_request && self.state.preview.pending {
+            let waited = self
+                .state
+                .preview
+                .requested_at
+                .map(|at| at.elapsed())
+                .unwrap_or_default();
+            if waited < Duration::from_millis(1_200) {
+                return false;
+            }
+            if self.preview_retries >= 2 {
+                self.state.preview.pending = false;
+                self.state.preview.message =
+                    Some("解码超时：未能从素材中取到画面，请重试".to_string());
+                return true;
+            }
+            self.preview_retries += 1;
+            self.state.preview.pending = false;
+        }
+
+        self.submit_preview_request(&target);
+        true
+    }
+
+    /// 提交一个取帧请求。
+    fn submit_preview_request(&mut self, target: &PreviewTarget) {
+        if self.state.ffmpeg.is_none() {
+            self.state.preview.pending = false;
+            self.state.preview.message = Some("未检测到 ffmpeg，无法解码视频预览".to_string());
+            return;
+        }
+
+        let mut request = Request::new(target.asset_path.clone(), target.source_ms);
+        request.is_image = target.is_image;
+        request.codec = target.codec.clone();
+        request.fps_milli = target.fps_milli;
+        request.src_width = target.src_width;
+        request.src_height = target.src_height;
+        request.max_width = decoder::MAX_PREVIEW_WIDTH;
+        request.prefetch = decoder::PREFETCH_FRAMES;
+        request.playback = self.state.playing;
+
+        let id = self.state.decoder.request(request);
+        self.state.preview.request_id = id;
+        self.state.preview.pending = true;
+        self.state.preview.requested_at = Some(Instant::now());
+        self.preview_requested_key = Some(target.cache_key.clone());
+        self.preview_retries = 0;
     }
 
     // ------------------------------------------------------------------
@@ -1040,7 +1323,31 @@ impl Workbench {
             self.state.timeline.set_playhead_ms_visible(ms, width);
         }
         self.drag = TimelineDrag::Playhead;
+        self.ensure_preview_pump(cx);
         cx.notify();
+    }
+
+    /// 按下预览区进度条：开始拖动播放头。
+    pub fn begin_scrub_pointer(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.scrub_to_pointer(position);
+        self.drag = TimelineDrag::Scrub;
+        self.ensure_preview_pump(cx);
+        cx.notify();
+    }
+
+    /// 把进度条上的指针位置换算成播放头时间。
+    fn scrub_to_pointer(&mut self, position: Point<Pixels>) {
+        let Some(bounds) = self.scrub_bounds.get() else {
+            return;
+        };
+        let width = f32::from(bounds.size.width).max(1.0);
+        let offset = f32::from(position.x - bounds.left()).clamp(0.0, width);
+        let duration = self.state.playback_duration_ms();
+        if duration <= 0 {
+            return;
+        }
+        let ms = ((offset / width) * duration as f32).round() as i64;
+        self.state.timeline.set_playhead_ms(ms);
     }
 
     /// 按下片段：更新选择并准备移动。
@@ -1245,6 +1552,14 @@ impl Workbench {
             return;
         }
 
+        // 预览进度条拖动与时间线无关，单独处理。
+        if matches!(self.drag, TimelineDrag::Scrub) {
+            self.scrub_to_pointer(event.position);
+            self.ensure_preview_pump(cx);
+            cx.notify();
+            return;
+        }
+
         let Some((local_x, _)) = self.timeline_local(event.position) else {
             return;
         };
@@ -1265,10 +1580,12 @@ impl Workbench {
 
         let drag = self.drag.clone();
         match drag {
+            TimelineDrag::Scrub => {}
             TimelineDrag::Playhead => {
                 self.state
                     .timeline
                     .set_playhead_ms_visible(pointer_ms, width);
+                self.ensure_preview_pump(cx);
                 cx.notify();
             }
             TimelineDrag::Clips {
@@ -1483,6 +1800,8 @@ impl Workbench {
             }
             _ => {}
         }
+        // 剪辑结束后播放头处的内容可能已经变化，刷新预览。
+        self.ensure_preview_pump(cx);
         cx.notify();
     }
 
@@ -1537,15 +1856,16 @@ impl Workbench {
 
     /// 播放 / 暂停。
     pub fn toggle_playback(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let duration = self.state.playback_duration_ms();
-
         if self.state.playing {
             self.state.playing = false;
             self.state.play_token += 1;
+            self.state.preview.pending = false;
+            self.last_tick = None;
             cx.notify();
             return;
         }
 
+        let duration = self.state.playback_duration_ms();
         if duration <= 0 {
             self.show_toast(
                 Toast::warning(
@@ -1563,45 +1883,8 @@ impl Workbench {
 
         self.state.playing = true;
         self.state.play_token += 1;
-        let token = self.state.play_token;
-
-        cx.spawn(async move |this, cx| {
-            let mut last = Instant::now();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(33))
-                    .await;
-
-                let now = Instant::now();
-                let delta = (now - last).as_millis() as i64;
-                last = now;
-
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        if !this.state.playing || this.state.play_token != token {
-                            return false;
-                        }
-
-                        let duration = this.state.playback_duration_ms();
-                        let step =
-                            playback::advance(this.state.timeline.playhead_ms, delta, duration);
-                        let width = this.timeline_width();
-                        this.state
-                            .timeline
-                            .set_playhead_ms_visible(step.playhead_ms, width);
-                        this.state.playing = step.playing;
-                        cx.notify();
-                        step.playing
-                    })
-                    .unwrap_or(false);
-
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-
+        self.last_tick = Some(Instant::now());
+        self.ensure_preview_pump(cx);
         cx.notify();
     }
 
@@ -1631,7 +1914,12 @@ impl Render for Workbench {
         if self.state.panes.media {
             middle = middle.child(media_library::render(&self.state, &theme, &self.search, cx));
         }
-        middle = middle.child(preview::render(&self.state, &theme, cx));
+        middle = middle.child(preview::render(
+            &self.state,
+            &theme,
+            self.scrub_bounds.clone(),
+            cx,
+        ));
         if self.state.panes.inspector {
             middle = middle.child(inspector::render(&self.state, &theme, cx));
         }
@@ -1705,11 +1993,11 @@ impl Render for Workbench {
             }))
             .on_action(
                 cx.listener(|this, _: &actions::PreviousFrame, _window, cx| {
-                    this.seek_by(-33, cx);
+                    this.step_frame(-1, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &actions::NextFrame, _window, cx| {
-                this.seek_by(33, cx);
+                this.step_frame(1, cx);
             }))
             .on_action(cx.listener(|this, _: &actions::DeleteClip, window, cx| {
                 if this.search_focused(window, cx) {

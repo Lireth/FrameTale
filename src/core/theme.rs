@@ -3,7 +3,7 @@
 //! 所有颜色、尺寸、字体都来自这里，面板与控件不得内联硬编码色值。
 //! 设计令牌对应 `assets/UI/frametale-design-reference.html` 的 `:root` 变量。
 
-use gpui::{rgb, App, Global, Rgba};
+use gpui::{rgb, rgba, App, Global, Rgba};
 
 /// 工作台尺寸令牌，单位为逻辑像素。
 pub mod metrics {
@@ -139,6 +139,9 @@ pub struct Theme {
     pub lane: Rgba,
     pub lane_primary: Rgba,
 
+    // 预览画面上的叠加层（半透明，保证画面变化时依然可读）
+    pub preview_overlay: Rgba,
+
     // 窗口标题栏按钮
     pub caption_close_hover: Rgba,
 }
@@ -196,6 +199,8 @@ impl Theme {
 
             lane: rgb(0x1A1D22),
             lane_primary: rgb(0x1C1F25),
+
+            preview_overlay: rgba(0x0B0D10CC),
 
             caption_close_hover: rgb(0xC42B1C),
         }

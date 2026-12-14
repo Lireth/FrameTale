@@ -5,6 +5,7 @@ use gpui::{div, px, Div};
 
 use crate::core::state::AppState;
 use crate::core::theme::{metrics, Theme, FONT_MONO};
+use crate::utils::format::format_bytes;
 use crate::utils::timecode::format_clock;
 
 /// 渲染状态栏。
@@ -71,7 +72,9 @@ pub fn render(state: &AppState, theme: &Theme) -> Div {
                 .gap(px(5.0))
                 .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(ffprobe_color))
                 .child(div().text_color(theme.text_secondary).child(ffprobe_text)),
-        );
+        )
+        .child(div().w(px(1.0)).h(px(10.0)).bg(theme.border))
+        .child(decode_text(state, theme));
 
     if missing > 0 {
         middle = middle
@@ -139,4 +142,38 @@ fn short_version(version: &str) -> String {
         .unwrap_or(version)
         .trim_end_matches(',')
         .to_string()
+}
+
+/// 解码方式与帧缓存状态（硬件解码必须经过真实解码确认才算已启用）。
+fn decode_text(state: &AppState, theme: &Theme) -> Div {
+    let status = state.decoder.status();
+    let active = status.accel.is_some() && status.confirmed;
+    let color = if active {
+        theme.success
+    } else if status.error.is_some() {
+        theme.warning
+    } else {
+        theme.text_secondary
+    };
+
+    let cache = if status.cache_bytes > 0 {
+        format!(
+            " · 缓存 {} 帧 {}",
+            status.cache_frames,
+            format_bytes(status.cache_bytes as u64)
+        )
+    } else {
+        String::new()
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
+        .child(div().text_color(theme.text_secondary).child(format!(
+            "解码 {}{}",
+            status.summary(),
+            cache
+        )))
 }

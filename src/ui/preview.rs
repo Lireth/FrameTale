@@ -1,19 +1,36 @@
-//! 中央预览区：画布、时间码、播放控制。
+//! 中央预览区：真实视频画面、进度拖动、时间码与播放控制。
+//!
+//! 预览画面来自解码引擎交付的真实帧（BGRA → `gpui::RenderImage`），
+//! 不是定时替换的静态图片：每一帧都由 ffmpeg 按播放头时间解码得到。
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{div, px, Div, InteractiveElement};
+use gpui::{
+    canvas, div, fill, img, point, px, size, Bounds, Div, InteractiveElement, Pixels, Stateful,
+};
 
 use crate::core::icons::{icon, Icon};
-use crate::core::state::AppState;
+use crate::core::state::{AppState, PreviewFrame};
 use crate::core::theme::{metrics, radius, Theme, FONT_MONO};
+use crate::engine::decoder::DecoderStatus;
 use crate::ui::widgets::button::icon_button;
 use crate::ui::workbench::Workbench;
 use crate::utils::timecode::format_timecode;
 
 /// 渲染预览区。
-pub fn render(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>) -> Div {
+///
+/// `scrub_bounds` 由进度条自绘时写入，供工作台把指针位置换算成时间。
+pub fn render(
+    state: &AppState,
+    theme: &Theme,
+    scrub_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    cx: &mut gpui::Context<Workbench>,
+) -> Div {
     let fps = state.project.settings.fps;
     let duration = state.playback_duration_ms();
+    let status = state.decoder.status();
 
     let canvas = div()
         .relative()
@@ -40,9 +57,10 @@ pub fn render(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>
                     crate::utils::format::format_fps(state.project.settings.fps)
                 )),
         )
-        .child(frame(state, theme));
+        .child(frame(state, theme, &status, fps));
 
-    let transport = transport_bar(state, theme, duration, fps, cx);
+    let transport = transport_bar(state, theme, duration, fps, &status, cx);
+    let scrub = scrub_bar(state, theme, scrub_bounds, cx);
 
     div()
         .flex_1()
@@ -52,72 +70,235 @@ pub fn render(state: &AppState, theme: &Theme, cx: &mut gpui::Context<Workbench>
         .flex_col()
         .bg(theme.bg_primary)
         .child(canvas)
+        .child(scrub)
         .child(transport)
 }
 
-/// 16:9 预览画布。
-fn frame(state: &AppState, theme: &Theme) -> Div {
-    let mut inner = div()
+/// 画面容器：按项目画幅比例显示真实帧。
+fn frame(state: &AppState, theme: &Theme, status: &DecoderStatus, fps: f64) -> Div {
+    let ratio = state.project.settings.width as f32 / state.project.settings.height.max(1) as f32;
+
+    let mut container = div()
+        .relative()
+        .w_full()
+        .max_w(px(760.0))
+        .aspect_ratio(ratio.max(0.1))
+        .rounded(px(2.0))
+        .bg(theme.bg_canvas)
+        .border_1()
+        .border_color(theme.border_faint)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center();
+
+    match &state.preview.frame {
+        Some(frame) => {
+            container = container
+                .child(
+                    img(frame.image.clone())
+                        .w_full()
+                        .h_full()
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+                .child(frame_badge(theme, frame, fps))
+                .child(decoder_badge(theme, status));
+        }
+        None => {
+            container = container.child(placeholder(state, theme, status));
+        }
+    }
+
+    if let Some(message) = state.preview.message.as_ref() {
+        container = container.child(message_banner(theme, message));
+    }
+
+    container
+}
+
+/// 左上角：素材名 + 源素材时间码 + 解码耗时。
+fn frame_badge(theme: &Theme, frame: &PreviewFrame, fps: f64) -> Div {
+    let source = if frame.source_ms > 0 {
+        format!(" · {}", format_timecode(frame.source_ms, fps))
+    } else {
+        String::new()
+    };
+    let timing = if frame.from_cache {
+        " · 缓存".to_string()
+    } else {
+        format!(" · {}ms", frame.decode_ms)
+    };
+    let size = format!(" · {}×{}", frame.width, frame.height);
+
+    div()
+        .absolute()
+        .left(px(8.0))
+        .top(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(radius::CONTROL))
+        .bg(theme.preview_overlay)
+        .font_family(FONT_MONO)
+        .text_size(px(10.0))
+        .text_color(theme.text_primary)
+        .child(format!("{}{}{}{}", frame.asset_name, source, size, timing))
+}
+
+/// 右上角：实际使用的解码方式（硬件 / CPU）。
+fn decoder_badge(theme: &Theme, status: &DecoderStatus) -> Div {
+    let is_gpu = status.accel.is_some() && status.confirmed;
+    let color = if is_gpu {
+        theme.success
+    } else {
+        theme.text_secondary
+    };
+    div()
+        .absolute()
+        .right(px(8.0))
+        .top(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(radius::CONTROL))
+        .bg(theme.preview_overlay)
+        .text_size(px(10.0))
+        .text_color(color)
+        .child(status.summary())
+}
+
+/// 没有画面时的占位说明（真实说明原因，不伪装成画面）。
+fn placeholder(state: &AppState, theme: &Theme, status: &DecoderStatus) -> Div {
+    let (title, hint) = if status.probing {
+        (
+            "正在检测硬件解码能力".to_string(),
+            "首次解码会用当前素材做一次真实解码验证".to_string(),
+        )
+    } else if state.preview.pending {
+        (
+            "解码中…".to_string(),
+            "正在从素材中提取播放头处的画面".to_string(),
+        )
+    } else {
+        let hint = state
+            .preview
+            .message
+            .clone()
+            .or_else(|| state.preview_target().err())
+            .unwrap_or_else(|| "播放头处没有画面".to_string());
+        ("VIDEO FRAME".to_string(), hint)
+    };
+
+    div()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(8.0));
+        .gap(px(8.0))
+        .child(icon(Icon::Film, 26.0, theme.text_disabled))
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(theme.text_secondary)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.text_disabled)
+                .child(hint),
+        )
+}
 
-    match state.clip_at_playhead() {
-        Some((track, clip)) => {
-            inner = inner
-                .child(icon(Icon::Film, 26.0, theme.text_disabled))
-                .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.0))
-                        .text_color(theme.text_secondary)
-                        .child(format!("{} · {}", track.name, clip.name)),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_disabled)
-                        .child("预览解码将在剪辑引擎阶段接入"),
+/// 底部错误 / 提示横幅。
+fn message_banner(theme: &Theme, message: &str) -> Div {
+    div()
+        .absolute()
+        .left(px(8.0))
+        .right(px(8.0))
+        .bottom(px(8.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(radius::CONTROL))
+        .bg(theme.preview_overlay)
+        .text_size(px(10.0))
+        .text_color(theme.warning)
+        .child(message.to_string())
+}
+
+/// 进度条：可点击 / 拖动定位。
+fn scrub_bar(
+    state: &AppState,
+    theme: &Theme,
+    bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    cx: &mut gpui::Context<Workbench>,
+) -> Stateful<Div> {
+    let duration = state.playback_duration_ms().max(0);
+    let fraction = if duration > 0 {
+        (state.timeline.playhead_ms as f32 / duration as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let paint_theme = theme.clone();
+    let measure = bounds_cell;
+    let track = canvas(
+        move |bounds, _window, _cx| {
+            measure.set(Some(bounds));
+            bounds
+        },
+        move |bounds, _state, window, _cx| {
+            let center = bounds.center().y;
+            let base = Bounds::new(
+                point(bounds.left(), center - px(2.0)),
+                size(bounds.size.width, px(4.0)),
+            );
+            window.paint_quad(fill(base, paint_theme.bg_panel_2).corner_radii(px(2.0)));
+
+            let filled_width = bounds.size.width * fraction;
+            if filled_width > px(0.0) {
+                let filled = Bounds::new(
+                    point(bounds.left(), center - px(2.0)),
+                    size(filled_width, px(4.0)),
                 );
-        }
-        None => {
-            let hint = if state.playback_duration_ms() == 0 {
-                "时间线为空 · 导入素材或载入示例项目"
-            } else {
-                "播放头处没有画面"
-            };
-            inner = inner
-                .child(icon(Icon::Film, 26.0, theme.text_disabled))
-                .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.0))
-                        .text_color(theme.text_disabled)
-                        .child("VIDEO FRAME 16:9"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_disabled)
-                        .child(hint),
-                );
-        }
-    }
+                window.paint_quad(fill(filled, paint_theme.accent).corner_radii(px(2.0)));
+            }
+
+            let knob_radius = px(5.0);
+            let knob = Bounds::new(
+                point(
+                    bounds.left() + filled_width - knob_radius,
+                    center - knob_radius,
+                ),
+                size(knob_radius * 2.0, knob_radius * 2.0),
+            );
+            window.paint_quad(fill(knob, paint_theme.text_primary).corner_radii(knob_radius));
+        },
+    )
+    .w_full()
+    .h_full();
 
     div()
+        .id("preview-scrub")
         .w_full()
-        .max_w(px(760.0))
-        .aspect_ratio(16.0 / 9.0)
-        .rounded(px(2.0))
-        .bg(theme.bg_panel)
-        .border_1()
-        .border_color(theme.border_faint)
+        .h(px(18.0))
+        .px(px(16.0))
         .flex()
         .items_center()
-        .justify_center()
-        .child(inner)
+        .cursor_pointer()
+        .child(track)
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.begin_scrub_pointer(event.position, cx);
+            }),
+        )
 }
 
 fn transport_bar(
@@ -125,6 +306,7 @@ fn transport_bar(
     theme: &Theme,
     duration: i64,
     fps: f64,
+    status: &DecoderStatus,
     cx: &mut gpui::Context<Workbench>,
 ) -> Div {
     let playing = state.playing;
@@ -174,7 +356,7 @@ fn transport_bar(
     let prev = if frame_step_enabled {
         icon_button("transport-prev", theme, Icon::PrevFrame, true, false).on_click(cx.listener(
             |this, _event, _window, cx| {
-                this.seek_by(-1_000 / 30, cx);
+                this.step_frame(-1, cx);
             },
         ))
     } else {
@@ -184,7 +366,7 @@ fn transport_bar(
     let next = if frame_step_enabled {
         icon_button("transport-next", theme, Icon::NextFrame, true, false).on_click(cx.listener(
             |this, _event, _window, cx| {
-                this.seek_by(1_000 / 30, cx);
+                this.step_frame(1, cx);
             },
         ))
     } else {
@@ -238,13 +420,17 @@ fn transport_bar(
                 .items_center()
                 .justify_end()
                 .gap(px(6.0))
-                .child(chip(theme, &state.project.settings.aspect_ratio_label()))
-                .child(chip(theme, "适应窗口")),
+                .child(chip(theme, &status.summary(), status.accel.is_some()))
+                .child(chip(
+                    theme,
+                    &state.project.settings.aspect_ratio_label(),
+                    false,
+                )),
         )
 }
 
 /// 只读信息标签（非按钮，避免误导为可点击功能）。
-fn chip(theme: &Theme, label: &str) -> Div {
+fn chip(theme: &Theme, label: &str, highlight: bool) -> Div {
     div()
         .flex()
         .items_center()
@@ -253,8 +439,16 @@ fn chip(theme: &Theme, label: &str) -> Div {
         .rounded(px(radius::CONTROL))
         .bg(theme.bg_panel)
         .border_1()
-        .border_color(theme.border)
+        .border_color(if highlight {
+            theme.success
+        } else {
+            theme.border
+        })
         .text_size(px(11.0))
-        .text_color(theme.text_secondary)
+        .text_color(if highlight {
+            theme.success
+        } else {
+            theme.text_secondary
+        })
         .child(label.to_string())
 }

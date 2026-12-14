@@ -505,4 +505,77 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&project_dir);
     }
+
+    /// 生成一份可直接 `--open` 打开的预览验收项目。
+    ///
+    /// 需要 `FRAMETALE_ACCEPTANCE_MEDIA`（真实素材目录）与
+    /// `FRAMETALE_ACCEPTANCE_PROJECT_OUT`（输出 .frametale 路径）。
+    /// 项目里按顺序放置多段不同分辨率的视频，用于验证播放、跨素材切换与播放头同步。
+    #[test]
+    fn writes_preview_acceptance_project() {
+        let Ok(dir) = std::env::var("FRAMETALE_ACCEPTANCE_MEDIA") else {
+            return;
+        };
+        let Ok(output) = std::env::var("FRAMETALE_ACCEPTANCE_PROJECT_OUT") else {
+            return;
+        };
+
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("读取验收素材目录")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        paths.sort();
+
+        let ffprobe = Ffprobe::detect();
+        let mut cache = ProbeCache::default();
+        let outcome = import_paths(&paths, ffprobe.as_ref(), &mut cache, &HashSet::new());
+        let mut videos: Vec<MediaAsset> = outcome
+            .assets
+            .into_iter()
+            .filter(|asset| asset.kind == MediaKind::Video)
+            .collect();
+        videos.sort_by(|left, right| left.name.cmp(&right.name));
+        assert!(!videos.is_empty(), "验收目录中没有视频素材");
+
+        let mut media = MediaLibrary::new();
+        media.add_all(videos.iter().cloned());
+
+        let mut project = Project::new("预览解码验收");
+        project.settings.width = 1920;
+        project.settings.height = 1080;
+        project.settings.fps = 30.0;
+
+        // 视频片段首尾相接，播放时会在不同分辨率 / 帧率的素材之间切换。
+        let mut timeline = Timeline::new_default();
+        let mut cursor = 0_i64;
+        for asset in &videos {
+            let duration = asset.duration_ms.unwrap_or(3_000).clamp(1_000, 6_000);
+            let clip = crate::timeline::model::Clip::new(
+                asset.name.clone(),
+                MediaKind::Video,
+                cursor,
+                duration,
+                Some(asset.id),
+                false,
+            );
+            timeline.tracks[1].insert_clip(clip);
+            cursor += duration;
+        }
+        assert!(cursor > 0);
+
+        let output_path = PathBuf::from(&output);
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        persistence::save_document(&output_path, &project, &media, &timeline)
+            .expect("保存预览验收项目");
+        eprintln!(
+            "预览验收项目已写入：{}（{} 个视频片段，总长 {}ms）",
+            output_path.display(),
+            timeline.tracks[1].clips.len(),
+            cursor
+        );
+    }
 }

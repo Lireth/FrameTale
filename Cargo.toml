@@ -10,6 +10,8 @@ license = "MIT"
 [dependencies]
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
+# 与 gpui 使用同一版本的 image，用于把解码帧直接包装成 RenderImage（避免额外拷贝）。
+image = "0.25"
 rfd = "0.15"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 serde = { version = "1", features = ["derive"] }
