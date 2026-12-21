@@ -1,0 +1,39 @@
+// FrameTale Windows 资源：应用图标 + 版本信息。
+// 不引用 SDK 头文件（rc.exe 内置支持这些关键字），因此不依赖 INCLUDE 环境变量。
+
+#define VS_VERSION_INFO 1
+#define FILEOS_NT 0x00040004L
+#define FILETYPE_APP 0x00000001L
+#define FILESUBTYPE_UNKNOWN 0x00000000L
+
+1 ICON "app.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS FILEOS_NT
+FILETYPE FILETYPE_APP
+FILESUBTYPE FILESUBTYPE_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", "FrameTale"
+            VALUE "FileDescription", "FrameTale Video Editor"
+            VALUE "FileVersion", "0.1.0-beta"
+            VALUE "InternalName", "FrameTale"
+            VALUE "LegalCopyright", "Copyright (C) 2026 FrameTale"
+            VALUE "OriginalFilename", "FrameTale.exe"
+            VALUE "ProductName", "FrameTale Video Editor"
+            VALUE "ProductVersion", "0.1.0-beta"
+            VALUE "Comments", "FrameTale 帧语 — Windows 桌面视频剪辑软件"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
