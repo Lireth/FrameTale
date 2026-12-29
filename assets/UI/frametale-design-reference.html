@@ -1,0 +1,2200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FrameTale 帧语 — UI/UX 设计参考</title>
+<meta name="description" content="FrameTale 帧语 Windows 桌面视频剪辑软件 UI/UX 设计参考实现，供 GPUI / Rust 开发对照。">
+<style>
+/* ==========================================================================
+   1. DESIGN TOKENS
+   与设计稿一致，命名按语义而非外观。GPUI 中建议映射为同名常量。
+   ========================================================================== */
+:root{
+  /* 表面 —— 层级靠明度，不依赖阴影 */
+  --bg-primary:#17191D;   /* 应用窗口底、时间线底 */
+  --bg-panel:#22262D;     /* 媒体库、属性面板、弹窗 */
+  --bg-panel-2:#292E36;   /* 悬浮底、轨道头、选中底 */
+  --bg-canvas:#0F1114;    /* 预览画布底 */
+  --bg-input:#1D2025;     /* 输入框、标签页轨、下拉底 */
+  --bg-hover:#2F353F;     /* secondary 悬停 */
+  --bg-pressed:#383F4B;   /* 按下态 / 菜单选中项 */
+  --bg-elevated:#2F353F;
+
+  /* 强调 —— 只用于三类语义：主操作、播放位置、当前选中 */
+  --accent:#F0B94A;
+  --accent-hover:#F5C969;
+  --accent-pressed:#D9A438;
+  --accent-dim:#3A3528;   /* 禁用态金色底 */
+  --accent-dim-text:#8A7A52;
+
+  /* 文字 */
+  --text-primary:#E9EAED;
+  --text-secondary:#9299A5;
+  --text-disabled:#5A606B;
+  --text-inverse:#17191D;
+
+  /* 描边 */
+  --border:#353A43;
+  --border-strong:#4A505C;
+  --border-faint:#2A2E36;
+
+  /* 状态（低饱和） */
+  --success:#6FBF8B;
+  --warning:#D98E5A;
+  --danger:#D9706A;
+  --info:#7BA3C9;
+
+  /* 时间线片段 —— 三色区分，无新增色相 */
+  --clip-video:#2E3A4A;
+  --clip-video-edge:#4A5F7A;
+  --clip-video-bar:#7BA3C9;
+  --clip-audio:#2A3F3A;
+  --clip-audio-edge:#3F6259;
+  --clip-audio-bar:#6FBF8B;
+  --clip-image:#2B3038;
+  --clip-image-edge:#4A505C;
+  --clip-image-bar:#9299A5;
+
+  /* 圆角 */
+  --r-clip:4px;
+  --r-control:6px;
+  --r-panel:8px;
+  --r-modal:12px;
+
+  /* 间距刻度 */
+  --s-1:2px; --s-2:4px; --s-3:6px; --s-4:8px;
+  --s-5:12px; --s-6:16px; --s-7:20px; --s-8:24px;
+  --s-9:32px; --s-10:40px; --s-11:48px;
+
+  /* 字体 —— Windows 原生链路，无需外部资源 */
+  --font-ui:"Segoe UI Variable Text","Segoe UI",Inter,"Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;
+  --font-mono:"JetBrains Mono","Cascadia Mono",Consolas,ui-monospace,monospace;
+
+  /* 工作台尺寸 —— 单一事实来源 */
+  --nav-h:44px;
+  --media-w:280px;
+  --inspector-w:296px;
+  --timeline-h:272px;
+  --track-head-w:168px;
+  --tl-toolbar-h:40px;
+  --ruler-h:28px;
+  --lane-v2-h:56px;
+  --lane-v1-h:72px;
+  --lane-a1-h:56px;
+  --hscroll-h:20px;
+  --transport-h:56px;
+  --px-per-sec:16; /* 时间线缩放：16 px = 1 s */
+}
+
+/* ==========================================================================
+   2. RESET / BASE
+   ========================================================================== */
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{
+  margin:0;
+  background:#0C0E11;
+  color:var(--text-primary);
+  font-family:var(--font-ui);
+  font-size:13px;
+  line-height:1.5;
+  -webkit-font-smoothing:antialiased;
+}
+h1,h2,h3,h4,p,dl,dd,figure{margin:0}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+kbd{font-family:var(--font-mono);font-size:11px}
+svg{display:block;flex:none}
+.sprite{position:absolute;width:0;height:0;overflow:hidden}
+.num{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+
+/* ==========================================================================
+   3. 文档外壳
+   ========================================================================== */
+.doc{max-width:1560px;margin:0 auto;padding:0 32px 96px}
+.doc-head{padding:64px 0 32px;border-bottom:1px solid var(--border);margin-bottom:32px}
+.doc-brand{display:flex;align-items:center;gap:14px}
+.doc-brand svg{width:40px;height:40px;color:var(--accent)}
+.doc-brand h1{font-size:28px;line-height:1.2;font-weight:600;letter-spacing:-.4px}
+.doc-brand h1 small{display:block;font-size:14px;font-weight:400;color:var(--text-secondary);letter-spacing:5px;margin-top:6px}
+.doc-tag{margin-top:22px;font-family:var(--font-mono);font-size:12px;letter-spacing:2.5px;color:var(--accent)}
+.doc-lede{margin-top:10px;max-width:760px;font-size:14px;line-height:1.7;color:var(--text-secondary)}
+.doc-meta{margin-top:20px;display:flex;flex-wrap:wrap;gap:8px}
+.doc-meta span{
+  font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);
+  border:1px solid var(--border);border-radius:var(--r-control);
+  padding:3px 8px;background:var(--bg-panel);
+}
+
+/* 文档内导航 */
+.doc-nav{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;gap:4px;
+  padding:12px 0;background:rgba(12,14,17,.9);backdrop-filter:blur(8px);
+  border-bottom:1px solid var(--border);margin-bottom:40px}
+.doc-nav a{
+  font-size:12px;color:var(--text-secondary);text-decoration:none;
+  padding:5px 10px;border-radius:var(--r-control);border:1px solid transparent;
+}
+.doc-nav a:hover{color:var(--text-primary);background:var(--bg-panel);border-color:var(--border)}
+
+/* 章节 */
+.sec{margin-bottom:72px;scroll-margin-top:64px}
+.sec-tag{font-family:var(--font-mono);font-size:11px;letter-spacing:2px;color:var(--accent)}
+.sec h2{font-size:24px;line-height:1.35;font-weight:600;margin-top:8px}
+.sec-desc{margin-top:10px;max-width:820px;font-size:13px;line-height:1.75;color:var(--text-secondary)}
+.sec-body{margin-top:24px}
+.sub{font-size:13px;font-weight:600;color:var(--text-primary);margin:32px 0 12px;
+  padding-bottom:8px;border-bottom:1px solid var(--border)}
+.sub small{font-weight:400;color:var(--text-secondary);margin-left:8px;font-family:var(--font-mono);font-size:11px}
+
+/* ==========================================================================
+   4. 工作台舞台（可缩放）
+   ========================================================================== */
+.stage-wrap{
+  border:1px solid var(--border);border-radius:var(--r-panel);
+  background:var(--bg-primary);overflow:hidden;
+}
+.stage-bar{
+  display:flex;align-items:center;gap:12px;padding:10px 14px;
+  border-bottom:1px solid var(--border);background:var(--bg-panel);
+}
+.stage-bar .lbl{font-size:12px;color:var(--text-secondary)}
+.stage-bar .lbl b{color:var(--text-primary);font-weight:600}
+.stage-bar .spacer{flex:1}
+.stage-bar label{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer}
+.stage-bar input[type=checkbox]{accent-color:var(--accent);width:13px;height:13px;cursor:pointer}
+.stage-viewport{overflow:hidden;background:#0C0E11}
+.stage-scaler{transform-origin:top left;will-change:transform}
+
+/* ==========================================================================
+   5. 应用根布局 —— 三段式：导航 / 中部三栏 / 时间线
+   对应 GPUI: flex_column([nav, flex_row([media, preview, inspector]), timeline])
+   ========================================================================== */
+.app{
+  width:1440px;height:900px;
+  display:grid;
+  grid-template-columns:var(--media-w) 1fr var(--inspector-w);
+  grid-template-rows:var(--nav-h) 1fr var(--timeline-h);
+  background:var(--bg-primary);
+  color:var(--text-primary);
+  font-size:13px;
+  overflow:hidden;
+  position:relative;
+  user-select:none;
+}
+.nav{grid-column:1/-1;grid-row:1}
+.media{grid-column:1;grid-row:2}
+.preview{grid-column:2;grid-row:2}
+.inspector{grid-column:3;grid-row:2}
+.timeline{grid-column:1/-1;grid-row:3}
+
+/* 布局标注开关 */
+.app.show-boxes .nav,
+.app.show-boxes .media,
+.app.show-boxes .preview,
+.app.show-boxes .inspector,
+.app.show-boxes .timeline{outline:1px solid rgba(240,185,74,.55);outline-offset:-1px}
+.app.show-boxes .nav::after,
+.app.show-boxes .media::after,
+.app.show-boxes .preview::after,
+.app.show-boxes .inspector::after,
+.app.show-boxes .timeline::after{
+  content:attr(data-box-label);
+  position:absolute;z-index:60;
+  font-family:var(--font-mono);font-size:10px;line-height:1;
+  padding:3px 5px;border-radius:3px;
+  background:var(--accent);color:var(--text-inverse);
+  pointer-events:none;white-space:nowrap;
+}
+.app.show-boxes .nav{position:relative}
+.app.show-boxes .nav::after{top:2px;left:50%;transform:translateX(-50%)}
+.app.show-boxes .media{position:relative}
+.app.show-boxes .media::after{top:2px;left:2px}
+.app.show-boxes .preview{position:relative}
+.app.show-boxes .preview::after{top:2px;left:2px}
+.app.show-boxes .inspector{position:relative}
+.app.show-boxes .inspector::after{top:2px;left:2px}
+.app.show-boxes .timeline{position:relative}
+.app.show-boxes .timeline::after{top:2px;left:172px}
+
+/* ==========================================================================
+   6. 顶部导航
+   ========================================================================== */
+.nav{
+  display:flex;align-items:center;height:var(--nav-h);
+  background:var(--bg-primary);
+  border-bottom:1px solid var(--border);
+  padding:0;
+}
+.nav-left{display:flex;align-items:center;gap:20px;padding-left:14px}
+.nav-left .logo{width:20px;height:20px;color:var(--accent)}
+.nav-left .wordmark{font-size:14px;font-weight:600;letter-spacing:-.2px}
+.nav-left .vdiv{width:1px;height:16px;background:var(--border)}
+.nav-item{font-size:13px;color:var(--text-primary);padding:4px 2px;border-radius:4px}
+.nav-item:hover{color:var(--accent)}
+.nav-spacer{flex:1}
+.nav-right{display:flex;align-items:center;gap:6px;padding-right:0}
+.caption{display:flex;align-items:center;margin-left:6px}
+.cap{
+  width:46px;height:44px;display:grid;place-items:center;
+  color:var(--text-secondary);
+}
+.cap:hover{background:var(--bg-panel-2);color:var(--text-primary)}
+.cap-close:hover{background:#C42B1C;color:#fff}
+.cap svg{width:10px;height:10px}
+
+/* ==========================================================================
+   7. 通用控件：按钮 / 图标按钮
+   ========================================================================== */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  height:28px;padding:0 12px;border-radius:var(--r-control);
+  font-size:13px;white-space:nowrap;
+  border:1px solid transparent;
+  transition:background .12s ease,border-color .12s ease,color .12s ease;
+}
+.btn svg{width:16px;height:16px}
+.btn-sm{height:28px;padding:0 10px;font-size:12px;gap:6px}
+.btn-secondary{background:var(--bg-panel-2);border-color:var(--border);color:var(--text-primary)}
+.btn-secondary:hover{background:var(--bg-hover);border-color:var(--border-strong)}
+.btn-secondary:active{background:var(--bg-pressed)}
+.btn-primary{background:var(--accent);color:var(--text-inverse);font-weight:600}
+.btn-primary:hover{background:var(--accent-hover)}
+.btn-primary:active{background:var(--accent-pressed)}
+.btn-primary svg{color:var(--text-inverse)}
+.btn-ghost{color:var(--text-secondary)}
+.btn-ghost:hover{background:var(--bg-panel-2);color:var(--text-primary)}
+.btn-ghost:active{background:var(--bg-pressed)}
+.btn-danger{background:var(--danger);color:var(--text-inverse);font-weight:600}
+.btn-danger:hover{background:#E0827C}
+.btn[disabled]{cursor:not-allowed}
+.btn-secondary[disabled]{background:var(--bg-panel);border-color:var(--border-faint);color:var(--text-disabled)}
+.btn-primary[disabled]{background:var(--accent-dim);color:var(--accent-dim-text)}
+.btn-ghost[disabled]{color:var(--text-disabled)}
+.btn.is-loading{cursor:progress}
+
+.ibtn{
+  width:28px;height:28px;display:grid;place-items:center;
+  border-radius:var(--r-control);color:var(--text-secondary);
+  transition:background .12s ease,color .12s ease;
+}
+.ibtn svg{width:16px;height:16px}
+.ibtn:hover{background:var(--bg-panel-2);color:var(--text-primary)}
+.ibtn:active{background:var(--bg-pressed)}
+.ibtn.is-active{background:var(--bg-panel-2);border:1px solid var(--border);color:var(--accent)}
+.ibtn[disabled]{color:var(--text-disabled);cursor:not-allowed}
+.ibtn[disabled]:hover{background:none;color:var(--text-disabled)}
+
+.spin{animation:spin .9s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation:none}}
+
+/* ==========================================================================
+   8. 媒体库
+   ========================================================================== */
+.media{
+  background:var(--bg-panel);
+  border-right:1px solid var(--border);
+  display:flex;flex-direction:column;gap:12px;
+  padding:12px;
+  overflow:hidden;
+}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.panel-head h2{font-size:16px;font-weight:600;line-height:24px}
+
+.search{
+  display:flex;align-items:center;gap:6px;height:28px;
+  padding:0 8px;border-radius:var(--r-control);
+  background:var(--bg-input);border:1px solid var(--border);
+}
+.search .ic{width:16px;height:16px;color:var(--text-secondary)}
+.search .ph{font-size:12px;color:var(--text-disabled)}
+.search .spacer{flex:1}
+.search kbd{color:var(--text-disabled);font-size:11px}
+
+.tabs{display:flex;gap:2px;height:28px;padding:2px;border-radius:var(--r-control);background:var(--bg-input)}
+.tab{
+  flex:1;display:grid;place-items:center;border-radius:4px;
+  font-size:12px;color:var(--text-secondary);
+}
+.tab:hover{color:var(--text-primary)}
+.tab.is-active{background:var(--bg-panel-2);color:var(--text-primary);font-weight:500}
+
+.rule{border:0;height:1px;background:var(--border);margin:0}
+
+.asset-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;overflow:hidden}
+.asset{
+  display:flex;flex-direction:column;gap:5px;padding:6px;
+  border-radius:var(--r-control);border:1px solid transparent;
+  cursor:pointer;transition:background .12s ease,border-color .12s ease;
+}
+.asset:hover{background:var(--bg-panel-2)}
+.asset.is-selected{background:var(--bg-panel-2);border-color:var(--accent);border-width:1.5px;padding:5.5px}
+.asset .thumb{
+  height:63px;border-radius:var(--r-clip);position:relative;overflow:hidden;
+  background:linear-gradient(135deg,#2B3038 0%,#363E4A 100%);
+  display:grid;place-items:center;
+}
+.asset .thumb svg{width:18px;height:18px;color:#5A606B;position:relative;z-index:2}
+.asset .thumb::after{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(180deg,rgba(23,25,29,0) 55%,rgba(23,25,29,.45) 100%);
+}
+.asset .name{font-size:12px;line-height:16px;color:var(--text-primary);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.asset.is-selected .name{font-weight:500}
+.asset .meta{font-family:var(--font-mono);font-size:11px;line-height:16px;color:var(--text-secondary)}
+.asset.t-video .thumb{background:linear-gradient(135deg,#22303C 0%,#33465A 100%)}
+.asset.t-audio .thumb{background:linear-gradient(135deg,#22322D 0%,#2E4740 100%)}
+.asset.t-audio .thumb svg{color:#3F6259}
+.asset.t-image .thumb{background:linear-gradient(135deg,#2A2F38 0%,#3B424E 100%)}
+.grid-hint{font-size:11px;line-height:16px;color:var(--text-disabled);margin-top:auto}
+
+/* ==========================================================================
+   9. 预览区
+   ========================================================================== */
+.preview{
+  background:var(--bg-primary);
+  display:flex;flex-direction:column;min-width:0;
+}
+.canvas{
+  flex:1;background:var(--bg-canvas);
+  position:relative;display:grid;place-items:center;
+  padding:24px;overflow:hidden;
+}
+.canvas-info{
+  position:absolute;top:12px;left:24px;
+  font-family:var(--font-mono);font-size:11px;color:var(--text-disabled);
+}
+.frame{
+  width:100%;max-width:816px;aspect-ratio:16/9;
+  border-radius:2px;overflow:hidden;position:relative;
+  background:linear-gradient(135deg,#20242B 0%,#2E343E 55%,#1B1E24 100%);
+  border:1px solid #2A2E36;
+  display:grid;place-items:center;
+  box-shadow:0 18px 48px -18px rgba(0,0,0,.7);
+}
+.frame::before{
+  content:"";position:absolute;inset:0;
+  background:
+    radial-gradient(120% 90% at 78% 18%,rgba(240,185,74,.10),transparent 60%),
+    radial-gradient(90% 70% at 12% 88%,rgba(123,163,201,.10),transparent 62%);
+}
+.frame-inner{
+  position:relative;display:flex;flex-direction:column;align-items:center;gap:8px;
+  color:#6B7280;
+}
+.frame-inner svg{width:26px;height:26px}
+.frame-inner span{font-family:var(--font-mono);font-size:11px;letter-spacing:1px}
+
+.transport{
+  height:var(--transport-h);flex:none;
+  display:flex;align-items:center;gap:0;
+  padding:0 16px;
+  border-top:1px solid var(--border);
+  background:var(--bg-primary);
+}
+.tp-left{display:flex;align-items:center;gap:6px;flex:1}
+.tp-center{display:flex;align-items:center;gap:8px}
+.tp-right{display:flex;align-items:center;gap:6px;flex:1;justify-content:flex-end}
+.tc-now{font-family:var(--font-mono);font-size:15px;font-weight:500;color:var(--text-primary)}
+.tc-total{font-family:var(--font-mono);font-size:13px;color:var(--text-secondary)}
+.btn-play{
+  width:40px;height:40px;border-radius:50%;
+  display:grid;place-items:center;
+  background:var(--bg-panel-2);border:1px solid var(--border);
+  color:var(--text-primary);
+}
+.btn-play:hover{background:var(--bg-hover);border-color:var(--border-strong)}
+.btn-play svg{width:16px;height:16px}
+
+.dropdown{
+  display:inline-flex;align-items:center;gap:6px;height:28px;
+  padding:0 6px 0 10px;border-radius:var(--r-control);
+  background:var(--bg-panel);border:1px solid var(--border);
+  font-size:12px;color:var(--text-primary);
+}
+.dropdown:hover{border-color:var(--border-strong)}
+.dropdown svg{width:16px;height:16px;color:var(--text-secondary)}
+
+/* ==========================================================================
+   10. 属性检查器
+   ========================================================================== */
+.inspector{
+  background:var(--bg-panel);
+  border-left:1px solid var(--border);
+  display:flex;flex-direction:column;gap:6px;
+  padding:12px;overflow:hidden;
+}
+.insp-head{display:flex;align-items:center;justify-content:space-between;height:22px}
+.insp-head h2{font-size:16px;font-weight:600;line-height:22px}
+.insp-head .ibtn{width:22px;height:22px}
+.insp-head .ibtn svg{width:14px;height:14px}
+
+.obj{
+  display:flex;align-items:center;gap:8px;height:34px;padding:5px 6px;
+  border-radius:var(--r-control);background:var(--bg-panel-2);
+}
+.obj .mini{
+  width:42px;height:24px;border-radius:3px;flex:none;
+  background:linear-gradient(135deg,#22303C,#33465A);
+}
+.obj .ox{display:flex;flex-direction:column;justify-content:center;min-width:0}
+.obj .on{font-size:12px;line-height:15px;font-weight:500;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.obj .ot{font-size:10px;line-height:13px;color:var(--text-secondary)}
+
+.rule-faint{border:0;height:1px;background:var(--border);flex:none}
+.prop-group{display:flex;flex-direction:column;gap:3px}
+.prop-group > h3{
+  font-size:11px;line-height:16px;font-weight:500;
+  letter-spacing:1px;color:var(--text-secondary);
+}
+.prop-row{display:flex;align-items:center;height:20px;gap:8px}
+.prop-row dt{width:88px;flex:none;font-size:12px;color:var(--text-secondary)}
+.prop-row dd{
+  flex:1;text-align:right;font-size:12px;
+  font-family:var(--font-mono);font-variant-numeric:tabular-nums;
+  color:var(--text-primary);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.prop-row dd.zh{font-family:var(--font-ui)}
+
+/* 滑杆 */
+.slider{position:relative;flex:1;height:20px;display:flex;align-items:center}
+.slider::before{
+  content:"";position:absolute;left:0;right:0;top:50%;height:2px;margin-top:-1px;
+  border-radius:1px;background:var(--border);
+}
+.slider::after{
+  content:"";position:absolute;left:0;top:50%;height:2px;margin-top:-1px;
+  border-radius:1px;background:var(--accent);
+  width:var(--fill,50%);
+}
+.slider i{
+  position:absolute;top:50%;margin-top:-6px;left:calc(var(--fill,50%) - 6px);
+  width:12px;height:12px;border-radius:50%;
+  background:var(--text-primary);border:2px solid var(--accent);
+  transition:margin-top .12s ease,width .12s ease,height .12s ease;
+}
+.slider:hover i{margin-top:-8px;width:16px;height:16px;left:calc(var(--fill,50%) - 8px)}
+.slider input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
+.slider .val{
+  margin-left:8px;width:36px;flex:none;text-align:right;
+  font-family:var(--font-mono);font-size:12px;
+}
+
+/* ==========================================================================
+   11. 时间线 —— 工具条 / 轨道头列 / 刻度 / 轨道 / 播放头
+   ========================================================================== */
+.timeline{
+  display:flex;flex-direction:column;
+  background:var(--bg-primary);
+  border-top:1px solid var(--border);
+  position:relative;
+  overflow:hidden;
+}
+.tl-bar{
+  height:var(--tl-toolbar-h);flex:none;
+  display:flex;align-items:center;justify-content:space-between;
+  padding:0 12px;background:var(--bg-panel);
+  border-bottom:1px solid var(--border);
+}
+.tl-group{display:flex;align-items:center;gap:4px}
+.tl-tool{
+  display:inline-flex;align-items:center;gap:6px;height:28px;
+  padding:0 10px 0 8px;border-radius:var(--r-control);
+  font-size:12px;color:var(--text-secondary);
+  border:1px solid transparent;
+}
+.tl-tool svg{width:16px;height:16px}
+.tl-tool:hover{background:var(--bg-panel-2);color:var(--text-primary)}
+.tl-tool.is-active{background:var(--bg-panel-2);border-color:var(--border);color:var(--text-primary)}
+.tl-tool.is-on{background:var(--bg-panel-2);border-color:var(--border);color:var(--text-primary)}
+.tl-tool.is-on svg{color:var(--accent)}
+.vdiv{width:1px;height:16px;background:var(--border);flex:none}
+.zoom-pct{width:44px;text-align:center;font-family:var(--font-mono);font-size:12px;color:var(--text-secondary)}
+.tl-zoom{width:120px;height:20px}
+
+.tl-body{flex:1;display:flex;min-height:0}
+.tl-headers{
+  width:var(--track-head-w);flex:none;
+  background:var(--bg-panel);border-right:1px solid var(--border);
+  display:flex;flex-direction:column;
+}
+.tl-corner{
+  height:var(--ruler-h);flex:none;display:flex;align-items:center;
+  padding-left:10px;font-size:11px;color:var(--text-disabled);
+  border-bottom:1px solid var(--border);
+}
+.tl-foot{
+  height:var(--hscroll-h);flex:none;display:flex;align-items:center;
+  padding-left:10px;font-size:11px;color:var(--text-disabled);
+}
+.track-head{
+  display:flex;align-items:center;gap:4px;
+  padding:0 6px 0 10px;
+  border-bottom:1px solid var(--border);
+}
+.track-head.t-v2,.track-head.t-a1{height:var(--lane-v2-h)}
+.track-head.t-v1{height:var(--lane-v1-h);background:var(--bg-panel-2)}
+.track-head > svg{width:16px;height:16px;color:var(--text-secondary);flex:none}
+.track-head .tk-name{
+  flex:1;min-width:0;font-size:12px;line-height:18px;font-weight:500;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.track-head .tbtn{
+  width:20px;height:20px;display:grid;place-items:center;
+  border-radius:4px;color:var(--text-secondary);flex:none;
+}
+.track-head .tbtn svg{width:16px;height:16px}
+.track-head .tbtn:hover{background:var(--bg-hover);color:var(--text-primary)}
+.track-head .tbtn.is-on{background:var(--bg-panel-2);color:var(--accent)}
+.track-head.locked .tk-name{color:var(--text-secondary)}
+
+.tl-lanes{flex:1;position:relative;min-width:0;overflow:hidden}
+
+.ruler{
+  height:var(--ruler-h);position:relative;
+  background:var(--bg-primary);
+  border-bottom:1px solid var(--border);
+  overflow:hidden;
+}
+.ruler .tick-minor{
+  position:absolute;left:0;right:0;bottom:0;height:8px;
+  background:repeating-linear-gradient(90deg,var(--border-faint) 0 1px,transparent 1px 32px);
+}
+.ruler .tick-major{
+  position:absolute;left:0;right:0;bottom:0;height:14px;
+  background:repeating-linear-gradient(90deg,var(--border-strong) 0 1px,transparent 1px 160px);
+}
+.ruler .rl{
+  position:absolute;top:2px;
+  font-family:var(--font-mono);font-size:10px;line-height:14px;
+  color:var(--text-secondary);
+}
+
+.lane{
+  position:relative;
+  background:#1A1D22;
+  border-bottom:1px solid #262A31;
+  overflow:hidden;
+}
+.lane.l-v2,.lane.l-a1{height:var(--lane-v2-h)}
+.lane.l-v1{height:var(--lane-v1-h);background:#1C1F25}
+
+/* 片段 */
+.clip{
+  position:absolute;border-radius:var(--r-clip);
+  overflow:hidden;cursor:pointer;
+  display:flex;flex-direction:column;
+}
+.clip .bar{height:3px;flex:none}
+.clip .clip-name{
+  position:absolute;top:8px;left:8px;right:8px;
+  font-size:11px;line-height:15px;font-weight:500;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  color:var(--text-primary);
+}
+.clip .film{
+  position:absolute;inset:3px 0 0 0;
+  background:repeating-linear-gradient(90deg,rgba(74,95,122,.4) 0 1px,transparent 1px 64px);
+}
+.clip .wave{position:absolute;inset:3px 0 0 0;overflow:hidden}
+.clip .wave i{
+  position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);
+  background:repeating-linear-gradient(90deg,var(--clip-audio-bar) 0 2px,transparent 2px 6px);
+}
+.clip .wave i:nth-child(1){height:30px;opacity:.18}
+.clip .wave i:nth-child(2){height:18px;opacity:.30}
+.clip .wave i:nth-child(3){height:8px;opacity:.55}
+
+.clip.video{background:var(--clip-video);border:1px solid var(--clip-video-edge)}
+.clip.video .bar{background:var(--clip-video-bar)}
+.clip.audio{background:var(--clip-audio);border:1px solid var(--clip-audio-edge)}
+.clip.audio .bar{background:var(--clip-audio-bar)}
+.clip.image{background:var(--clip-image);border:1px solid var(--clip-image-edge)}
+.clip.image .bar{background:var(--clip-image-bar)}
+.clip:hover{filter:brightness(1.12)}
+.clip.is-selected{border:2px solid var(--accent)}
+.clip.is-selected .clip-name{color:var(--accent);font-weight:600;left:10px}
+.clip.is-selected .handle{
+  position:absolute;top:0;bottom:0;width:6px;background:var(--accent);border-radius:2px;
+}
+.clip.is-selected .handle.l{left:0}
+.clip.is-selected .handle.r{right:0}
+.clip.is-missing{border:1.5px dashed var(--warning);background:#2B3038;opacity:.85}
+.clip.is-missing .bar{background:var(--warning)}
+.clip.is-missing .clip-name{color:var(--warning)}
+
+/* 播放头 —— 贯穿刻度与全部轨道，时间线唯一的金色元素 */
+.playhead{
+  position:absolute;left:569px;top:0;
+  width:14px;height:calc(var(--ruler-h) + var(--lane-v2-h) + var(--lane-v1-h) + var(--lane-a1-h));
+  pointer-events:none;z-index:30;
+}
+.playhead .head{
+  position:absolute;left:0;top:0;width:14px;height:16px;
+  background:var(--accent);
+  clip-path:polygon(0 0,100% 0,100% 44%,50% 94%,0 44%);
+}
+.playhead .line{
+  position:absolute;left:6px;top:15px;bottom:0;width:2px;
+  background:var(--accent);
+}
+
+.hscroll{
+  height:var(--hscroll-h);position:relative;
+  background:var(--bg-primary);border-top:1px solid var(--border);
+}
+.hscroll i{
+  position:absolute;left:0;top:7px;height:6px;width:430px;
+  border-radius:3px;background:var(--border);
+}
+
+/* ==========================================================================
+   12. 文档：色板 / 字阶 / 组件 / 状态 / 规格表
+   ========================================================================== */
+.swatch-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}
+.swatch{border:1px solid var(--border);border-radius:var(--r-panel);background:var(--bg-primary);padding:12px}
+.swatch .chip{height:64px;border-radius:6px;border:1px solid var(--border);margin-bottom:8px}
+.swatch .tk{font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)}
+.swatch .hex{font-family:var(--font-mono);font-size:14px;font-weight:600;margin-top:2px}
+.swatch .use{font-size:11px;line-height:16px;color:var(--text-secondary);margin-top:6px}
+
+.chips-row{display:flex;flex-wrap:wrap;gap:10px}
+.chip-item{
+  display:flex;align-items:center;gap:10px;
+  border:1px solid var(--border);border-radius:var(--r-control);
+  background:var(--bg-panel);padding:8px 12px 8px 8px;
+}
+.chip-item .sq{width:34px;height:34px;border-radius:5px;border:1px solid var(--border);flex:none}
+.chip-item .tx b{display:block;font-family:var(--font-mono);font-size:11px;font-weight:400;color:var(--text-secondary)}
+.chip-item .tx span{font-family:var(--font-mono);font-size:12px;font-weight:600}
+
+table.spec{width:100%;border-collapse:collapse;border:1px solid var(--border);
+  border-radius:var(--r-panel);overflow:hidden;font-size:12px}
+table.spec th{
+  text-align:left;font-weight:500;color:var(--text-secondary);
+  background:var(--bg-panel-2);padding:10px 14px;
+  border-bottom:1px solid var(--border);white-space:nowrap;font-size:11px;
+}
+table.spec td{padding:10px 14px;border-bottom:1px solid var(--border);vertical-align:top;line-height:1.6}
+table.spec tr:last-child td{border-bottom:0}
+table.spec td.k{font-weight:600;color:var(--text-primary);white-space:nowrap}
+table.spec td.m{font-family:var(--font-mono);color:var(--accent);white-space:nowrap}
+table.spec td.n{font-family:var(--font-mono);color:var(--text-secondary);white-space:nowrap}
+table.spec td.s{color:var(--text-secondary)}
+.ok{color:var(--success)}
+.warn{color:var(--warning)}
+.bad{color:var(--danger)}
+
+.spec-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.card{border:1px solid var(--border);border-radius:var(--r-panel);background:var(--bg-panel);padding:18px}
+.card h4{font-size:13px;font-weight:600;margin-bottom:8px}
+.card p{font-size:12px;line-height:1.75;color:var(--text-secondary)}
+.card code{font-family:var(--font-mono);font-size:11px;color:var(--accent);
+  background:rgba(240,185,74,.08);padding:1px 5px;border-radius:3px}
+
+.demo-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:16px;
+  border:1px solid var(--border);border-radius:var(--r-panel);background:var(--bg-primary)}
+.demo-label{width:100%;font-size:11px;color:var(--text-secondary);margin-bottom:2px;
+  font-family:var(--font-mono);letter-spacing:.5px}
+.demo-block{display:flex;flex-direction:column;gap:10px;margin-bottom:16px}
+
+/* 输入 */
+.field{display:flex;flex-direction:column;gap:6px;flex:0 0 320px;max-width:100%}
+.field label{font-size:12px;color:var(--text-secondary)}
+.input{
+  display:flex;align-items:center;gap:6px;height:36px;padding:0 12px;
+  border-radius:var(--r-control);background:var(--bg-input);
+  border:1px solid var(--border);font-size:13px;color:var(--text-primary);
+}
+.input::placeholder{color:var(--text-disabled)}
+.input:hover{border-color:var(--border-strong)}
+.input:focus,.input.is-focus{outline:none;border-color:var(--accent);border-width:1.5px}
+.input.is-error{border-color:var(--danger);border-width:1.5px}
+.input[disabled]{background:var(--bg-primary);border-color:var(--border-faint);color:var(--text-disabled)}
+.caret{width:1.5px;height:18px;background:var(--accent);animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.field .err{font-size:11px;color:var(--danger)}
+
+/* 菜单 / 下拉 */
+.menu{
+  width:280px;padding:4px;border-radius:var(--r-control);
+  background:var(--bg-panel-2);border:1px solid var(--border);
+  box-shadow:0 8px 20px -4px rgba(0,0,0,.4);
+}
+.menu-item{
+  display:flex;align-items:center;gap:8px;height:28px;padding:0 8px;
+  border-radius:4px;font-size:12px;color:var(--text-primary);
+}
+.menu-item:hover{background:var(--bg-pressed)}
+.menu-item .sp{flex:1}
+.menu-item kbd{color:var(--text-secondary);font-size:11px}
+.menu-item.is-disabled{color:var(--text-disabled);cursor:not-allowed}
+.menu-item.is-disabled:hover{background:none}
+.menu-item svg{width:16px;height:16px;color:var(--accent)}
+.menu-item .chev{color:var(--text-secondary)}
+.menu-sep{height:1px;background:var(--border);margin:4px 6px}
+
+/* Toast */
+.toast{
+  display:flex;align-items:center;gap:10px;padding:10px;
+  border-radius:var(--r-panel);background:var(--bg-panel-2);
+  border:1px solid var(--border);width:320px;
+}
+.toast svg{width:16px;height:16px}
+.toast .tb{flex:1;min-width:0}
+.toast .tt{font-size:12px;line-height:17px;font-weight:500}
+.toast .td{font-size:11px;line-height:15px;color:var(--text-secondary)}
+.toast .ta{font-size:12px;font-weight:500;color:var(--accent);flex:none}
+.toast.e-danger{border-color:var(--danger)}
+
+/* 空状态 */
+.empty{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;
+  padding:24px;border-radius:var(--r-panel);border:1px dashed var(--border-strong);
+  background:var(--bg-primary);text-align:center;min-height:150px;
+}
+.empty svg{width:24px;height:24px;color:var(--text-disabled)}
+.empty b{font-size:13px;font-weight:500}
+.empty span{font-size:11px;line-height:16px;color:var(--text-secondary);max-width:240px}
+
+/* 进度条 */
+.pbar{display:flex;height:6px;border-radius:3px;overflow:hidden;background:var(--border);width:100%}
+.pbar i{height:100%;background:var(--accent)}
+.pbar.ok i{background:var(--success)}
+.pbar.bad i{background:var(--danger)}
+
+/* 代码块 */
+pre.code{
+  margin:0;padding:16px 18px;border-radius:var(--r-panel);
+  background:#101216;border:1px solid var(--border);
+  font-family:var(--font-mono);font-size:12px;line-height:1.75;
+  color:var(--text-secondary);overflow-x:auto;
+}
+pre.code b{color:var(--accent);font-weight:400}
+pre.code i{color:var(--text-disabled);font-style:normal}
+pre.code em{color:var(--success);font-style:normal}
+
+.doc-foot{border-top:1px solid var(--border);padding-top:24px;margin-top:24px;
+  font-size:12px;line-height:1.8;color:var(--text-disabled)}
+</style>
+</head>
+<body>
+
+<!-- ==========================================================================
+     SVG 图标精灵 —— 与设计稿 44 枚线性图标一致，1.5 描边、圆角端点
+     用法：<svg class="ic"><use href="#i-search"/></svg>
+     ========================================================================== -->
+<svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-logo" viewBox="0 0 40 40" fill="none">
+    <g stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 14V9a3 3 0 0 1 3-3h5"/><path d="M34 14V9a3 3 0 0 0-3-3h-5"/>
+      <path d="M6 26v5a3 3 0 0 0 3 3h5"/><path d="M34 26v5a3 3 0 0 1-3 3h-5"/>
+    </g>
+    <path d="M20 13v15" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" opacity=".85"/>
+    <circle cx="20" cy="13" r="2.8" fill="currentColor" opacity=".85"/>
+  </symbol>
+  <symbol id="i-search" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/>
+    </g>
+  </symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16" fill="none">
+    <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="i-close" viewBox="0 0 16 16" fill="none">
+    <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="i-check" viewBox="0 0 16 16" fill="none">
+    <path d="M3.5 8.5l3 3 6-6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 16 16" fill="none">
+    <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 16 16" fill="none">
+    <path d="M6 4l4 4-4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="i-folder" viewBox="0 0 16 16" fill="none">
+    <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.4 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="i-file-plus" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6L9 2z"/>
+      <path d="M9 2v4h4"/><path d="M8 8.5v3.5M6.25 10.25h3.5"/>
+    </g>
+  </symbol>
+  <symbol id="i-save" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 3.5A1.5 1.5 0 0 1 4.5 2h6.4L13 4.1v8.4a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 3 12.5v-9z"/>
+      <path d="M5.5 2v3.5h4.5V2"/><path d="M5.5 14v-4h5v4"/>
+    </g>
+  </symbol>
+  <symbol id="i-undo" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 4 3 7l3 3"/><path d="M3 7h6.5a3.5 3.5 0 0 1 0 7H7"/>
+    </g>
+  </symbol>
+  <symbol id="i-redo" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M10 4l3 3-3 3"/><path d="M13 7H6.5a3.5 3.5 0 0 0 0 7H9"/>
+    </g>
+  </symbol>
+  <symbol id="i-export" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 10V2.5"/><path d="M5 5.5l3-3 3 3"/>
+      <path d="M3 9.5v3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5v-3"/>
+    </g>
+  </symbol>
+  <symbol id="i-import" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.5V10"/><path d="M5 7l3 3 3-3"/>
+      <path d="M3 9.5v3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5v-3"/>
+    </g>
+  </symbol>
+  <symbol id="i-film" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="3" width="12" height="10" rx="1.5"/>
+      <path d="M5 3v10M11 3v10M2 6.5h3M2 9.5h3M11 6.5h3M11 9.5h3"/>
+    </g>
+  </symbol>
+  <symbol id="i-audio" viewBox="0 0 16 16" fill="none">
+    <path d="M2.5 6.5v3M5 4.5v7M7.5 2.5v11M10 5v6M12.5 6.5v3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="i-image" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="3" width="12" height="10" rx="1.5"/>
+      <circle cx="5.75" cy="6.25" r="1.25"/><path d="M14 10l-3.5-3.5L4 13"/>
+    </g>
+  </symbol>
+  <symbol id="i-play" viewBox="0 0 16 16" fill="none">
+    <path d="M5 3.2l7.2 4.8L5 12.8V3.2z" fill="currentColor"/>
+  </symbol>
+  <symbol id="i-pause" viewBox="0 0 16 16" fill="none">
+    <path d="M5.8 3.5v9M10.2 3.5v9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="i-frame-prev" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M11 4.5 6.5 8l4.5 3.5"/><path d="M4.5 4v8"/>
+    </g>
+  </symbol>
+  <symbol id="i-frame-next" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 4.5 9.5 8 5 11.5"/><path d="M11.5 4v8"/>
+    </g>
+  </symbol>
+  <symbol id="i-volume" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 6.2h2.2L8 3.5v9L4.7 9.8H2.5V6.2z"/>
+      <path d="M10.5 5.8a3 3 0 0 1 0 4.4M12.6 4a5.6 5.6 0 0 1 0 8"/>
+    </g>
+  </symbol>
+  <symbol id="i-mute" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 6.2h2.2L8 3.5v9L4.7 9.8H2.5V6.2z"/><path d="M11 6l3 4M14 6l-3 4"/>
+    </g>
+  </symbol>
+  <symbol id="i-lock" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>
+    </g>
+  </symbol>
+  <symbol id="i-eye" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/>
+      <circle cx="8" cy="8" r="2"/>
+    </g>
+  </symbol>
+  <symbol id="i-scissors" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="4.5" cy="4.5" r="2"/><circle cx="4.5" cy="11.5" r="2"/>
+      <path d="M6.2 5.8 14 12.5M6.2 10.2 14 3.5"/>
+    </g>
+  </symbol>
+  <symbol id="i-trash" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 4.5h11"/><path d="M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5"/>
+      <path d="M4 4.5l.7 8a1.5 1.5 0 0 0 1.5 1.3h3.6a1.5 1.5 0 0 0 1.5-1.3l.7-8"/>
+    </g>
+  </symbol>
+  <symbol id="i-more" viewBox="0 0 16 16" fill="none">
+    <g fill="currentColor"><circle cx="4" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12" cy="8" r="1.2"/></g>
+  </symbol>
+  <symbol id="i-zoom-in" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14M7 5v4M5 7h4"/>
+    </g>
+  </symbol>
+  <symbol id="i-zoom-out" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14M5 7h4"/>
+    </g>
+  </symbol>
+  <symbol id="i-fit" viewBox="0 0 16 16" fill="none">
+    <path d="M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="i-magnet" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 3v5a4 4 0 0 0 8 0V3"/><path d="M4 3h2.5M9.5 3H12M4 5.6h2.5M9.5 5.6H12"/>
+    </g>
+  </symbol>
+  <symbol id="i-refresh" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/>
+    </g>
+  </symbol>
+  <symbol id="i-cursor" viewBox="0 0 16 16" fill="none">
+    <path d="M4 2.5l8 5.5-3.6.9 2.1 3.9-1.6.9-2.1-3.9L4 11.5V2.5z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="i-settings" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="2.2"/>
+      <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"/>
+    </g>
+  </symbol>
+  <symbol id="i-sliders" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 5h7M11.5 5h2M2.5 11h2M6.5 11h7"/>
+      <circle cx="10.5" cy="5" r="1.5"/><circle cx="5.5" cy="11" r="1.5"/>
+    </g>
+  </symbol>
+  <symbol id="i-keyboard" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1.5" y="4" width="13" height="8" rx="1.5"/>
+      <path d="M4.5 6.5h.01M7 6.5h.01M9.5 6.5h.01M12 6.5h.01M5 9.5h6"/>
+    </g>
+  </symbol>
+  <symbol id="i-clock" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>
+    </g>
+  </symbol>
+  <symbol id="i-info" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="6"/><path d="M8 7.2v4M8 4.9v.2"/>
+    </g>
+  </symbol>
+  <symbol id="i-warning" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.5l6.5 11h-13L8 2.5z"/><path d="M8 6.5v3.5M8 11.8v.2"/>
+    </g>
+  </symbol>
+  <symbol id="i-error" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/>
+    </g>
+  </symbol>
+  <symbol id="i-link" viewBox="0 0 16 16" fill="none">
+    <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6.8 9.2a2.8 2.8 0 0 0 4 0l2.3-2.3a2.8 2.8 0 0 0-4-4L8 3.9"/>
+      <path d="M9.2 6.8a2.8 2.8 0 0 0-4 0L2.9 9.1a2.8 2.8 0 0 0 4 4L8 12.1"/>
+    </g>
+  </symbol>
+  <symbol id="i-min" viewBox="0 0 10 10" fill="none">
+    <path d="M0 5.5h10" stroke="currentColor" stroke-width="1.2"/>
+  </symbol>
+  <symbol id="i-max" viewBox="0 0 10 10" fill="none">
+    <rect x=".6" y=".6" width="8.8" height="8.8" stroke="currentColor" stroke-width="1.2"/>
+  </symbol>
+  <symbol id="i-cap-close" viewBox="0 0 10 10" fill="none">
+    <path d="M1 1l8 8M9 1 1 9" stroke="currentColor" stroke-width="1.2"/>
+  </symbol>
+  <symbol id="i-spinner" viewBox="0 0 16 16" fill="none">
+    <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.6" stroke-opacity=".3"/>
+    <path d="M8 2a6 6 0 0 1 6 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+  </symbol>
+</svg>
+
+
+<div class="doc">
+
+<!-- ======================= 文档头 ======================= -->
+<header class="doc-head">
+  <div class="doc-brand">
+    <svg><use href="#i-logo"/></svg>
+    <h1>FrameTale<small>帧 语</small></h1>
+  </div>
+  <p class="doc-tag">EVERY FRAME TELLS A STORY.</p>
+  <p class="doc-lede">
+    让每一帧，都有自己的故事。本文件是 FrameTale 的 <strong>UI/UX 设计参考实现</strong>：
+    用语义化 HTML + CSS 变量还原设计稿，供 Rust / GPUI 原生开发对照。
+    不含业务逻辑，只表达布局结构、设计令牌、组件状态与尺寸关系。
+  </p>
+  <div class="doc-meta">
+    <span>Windows Desktop Video Editor</span>
+    <span>基准 1440 × 900 @ 100% DPI</span>
+    <span>Cinematic Minimalism</span>
+    <span>单文件 · 无外部依赖</span>
+  </div>
+</header>
+
+<nav class="doc-nav">
+  <a href="#tokens">01 设计令牌</a>
+  <a href="#workbench">02 主工作台</a>
+  <a href="#components">03 组件系统</a>
+  <a href="#states">04 状态设计</a>
+  <a href="#specs">05 布局规格</a>
+  <a href="#mapping">06 开发对照</a>
+</nav>
+
+
+<!-- ======================= 01 设计令牌 ======================= -->
+<section class="sec" id="tokens">
+  <p class="sec-tag">01 / DESIGN TOKENS</p>
+  <h2>设计令牌</h2>
+  <p class="sec-desc">
+    所有颜色以 CSS 变量声明在 <code>:root</code>，命名按语义而非外观。
+    GPUI 中建议映射为同名 <code>Rgba</code> 常量，禁止在组件内写死十六进制值。
+  </p>
+
+  <div class="sec-body">
+    <h3 class="sub">表面层级<small>Surface · 层级靠明度，不依赖阴影与渐变</small></h3>
+    <div class="swatch-grid">
+      <div class="swatch"><div class="chip" style="background:var(--bg-primary)"></div>
+        <div class="tk">bg.primary</div><div class="hex">#17191D</div>
+        <div class="use">窗口底 · 时间线底</div></div>
+      <div class="swatch"><div class="chip" style="background:var(--bg-panel)"></div>
+        <div class="tk">bg.panel</div><div class="hex">#22262D</div>
+        <div class="use">媒体库 · 属性面板 · 弹窗</div></div>
+      <div class="swatch"><div class="chip" style="background:var(--bg-panel-2)"></div>
+        <div class="tk">bg.panel-2</div><div class="hex">#292E36</div>
+        <div class="use">悬浮底 · 轨道头 · 选中底</div></div>
+      <div class="swatch"><div class="chip" style="background:var(--bg-canvas)"></div>
+        <div class="tk">bg.canvas</div><div class="hex">#0F1114</div>
+        <div class="use">预览画布底</div></div>
+      <div class="swatch"><div class="chip" style="background:var(--bg-input)"></div>
+        <div class="tk">bg.input</div><div class="hex">#1D2025</div>
+        <div class="use">输入框 · Tabs 轨 · 下拉底</div></div>
+      <div class="swatch"><div class="chip" style="background:var(--bg-hover)"></div>
+        <div class="tk">bg.hover</div><div class="hex">#2F353F</div>
+        <div class="use">secondary 悬停</div></div>
+      <div class="swatch"><div class="chip" style="background:var(--bg-pressed)"></div>
+        <div class="tk">bg.pressed</div><div class="hex">#383F4B</div>
+        <div class="use">按下态 · 菜单选中项</div></div>
+    </div>
+
+    <h3 class="sub">强调色与文字<small>Accent &amp; Text</small></h3>
+    <div class="chips-row">
+      <div class="chip-item"><div class="sq" style="background:var(--accent)"></div>
+        <div class="tx"><b>accent</b><span>#F0B94A</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--accent-hover)"></div>
+        <div class="tx"><b>accent.hover</b><span>#F5C969</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--accent-pressed)"></div>
+        <div class="tx"><b>accent.pressed</b><span>#D9A438</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--text-primary)"></div>
+        <div class="tx"><b>text.primary</b><span>#E9EAED</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--text-secondary)"></div>
+        <div class="tx"><b>text.secondary</b><span>#9299A5</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--text-disabled)"></div>
+        <div class="tx"><b>text.disabled</b><span>#5A606B</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--border)"></div>
+        <div class="tx"><b>border</b><span>#353A43</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--border-strong)"></div>
+        <div class="tx"><b>border.strong</b><span>#4A505C</span></div></div>
+    </div>
+
+    <h3 class="sub">状态色<small>Status · 低饱和，不与品牌金争夺注意力</small></h3>
+    <div class="chips-row">
+      <div class="chip-item"><div class="sq" style="background:var(--success)"></div>
+        <div class="tx"><b>status.success</b><span>#6FBF8B</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--warning)"></div>
+        <div class="tx"><b>status.warning</b><span>#D98E5A</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--danger)"></div>
+        <div class="tx"><b>status.danger</b><span>#D9706A</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--info)"></div>
+        <div class="tx"><b>status.info</b><span>#7BA3C9</span></div></div>
+    </div>
+
+    <h3 class="sub">时间线片段<small>Clip · 三色区分类型，无新增色相</small></h3>
+    <div class="chips-row">
+      <div class="chip-item"><div class="sq" style="background:var(--clip-video);border-color:var(--clip-video-edge);box-shadow:inset 0 3px 0 var(--clip-video-bar)"></div>
+        <div class="tx"><b>clip.video</b><span>#2E3A4A</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--clip-audio);border-color:var(--clip-audio-edge);box-shadow:inset 0 3px 0 var(--clip-audio-bar)"></div>
+        <div class="tx"><b>clip.audio</b><span>#2A3F3A</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:var(--clip-image);border-color:var(--clip-image-edge);box-shadow:inset 0 3px 0 var(--clip-image-bar)"></div>
+        <div class="tx"><b>clip.image</b><span>#2B3038</span></div></div>
+      <div class="chip-item"><div class="sq" style="background:#2E3A4A;border:2px solid var(--accent)"></div>
+        <div class="tx"><b>clip.selected</b><span>边框 2px 金</span></div></div>
+    </div>
+
+    <h3 class="sub">字阶<small>Type Scale · 拉丁字符 Inter / 中文 Noto Sans SC / 数值等宽</small></h3>
+    <table class="spec">
+      <thead><tr><th>Token</th><th>字号 / 行高</th><th>字重</th><th>用途</th><th>样例</th></tr></thead>
+      <tbody>
+        <tr><td class="n">display</td><td class="n">48 / 56</td><td class="s">SemiBold</td><td class="s">欢迎页主标题、品牌标语</td>
+          <td style="font-size:24px;font-weight:600;letter-spacing:-.4px">FrameTale</td></tr>
+        <tr><td class="n">h1</td><td class="n">28 / 36</td><td class="s">SemiBold</td><td class="s">弹窗标题、设置页标题</td>
+          <td style="font-size:20px;font-weight:600">新建项目</td></tr>
+        <tr><td class="n">h2</td><td class="n">18 / 26</td><td class="s">SemiBold</td><td class="s">面板标题、区块标题</td>
+          <td style="font-size:16px;font-weight:600">属性检查器</td></tr>
+        <tr><td class="n">h3</td><td class="n">13 / 20</td><td class="s">SemiBold</td><td class="s">分组标题、字段名</td>
+          <td style="font-size:13px;font-weight:600">视频信息</td></tr>
+        <tr><td class="n">body</td><td class="n">13 / 20</td><td class="s">Regular</td><td class="s">正文、按钮、菜单项</td>
+          <td style="font-size:13px">将素材拖拽到时间线，或使用右键菜单添加片段。</td></tr>
+        <tr><td class="n">body-sm</td><td class="n">12 / 18</td><td class="s">Regular</td><td class="s">列表项、片段名、提示</td>
+          <td style="font-size:12px;color:var(--text-secondary)">导入失败 · 文件格式不受支持</td></tr>
+        <tr><td class="n">caption</td><td class="n">11 / 16</td><td class="s">Regular</td><td class="s">元信息、素材参数</td>
+          <td style="font-size:11px;color:var(--text-secondary);font-family:var(--font-mono)">1920 × 1080 · 30 fps · H.264 · 12.4 MB</td></tr>
+        <tr><td class="n">timecode</td><td class="n">13 / 18</td><td class="s">Mono Medium</td><td class="s">时间码、帧号、码率</td>
+          <td style="font-size:13px;color:var(--accent);font-family:var(--font-mono)">00:01:24:18 / 00:03:45:06</td></tr>
+      </tbody>
+    </table>
+
+    <h3 class="sub">间距与圆角<small>Spacing &amp; Radius</small></h3>
+    <div class="chips-row">
+      <div class="chip-item" style="padding:10px 14px"><div class="tx">
+        <b>spacing</b><span style="font-size:12px">2 · 4 · 6 · 8 · 12 · 16 · 20 · 24 · 32 · 40 · 48</span></div></div>
+      <div class="chip-item" style="padding:10px 14px"><div class="tx">
+        <b>radius</b><span style="font-size:12px">4 片段 · 6 控件 · 8 面板 · 12 弹窗</span></div></div>
+    </div>
+  </div>
+</section>
+
+
+<!-- ======================= 02 主工作台 ======================= -->
+<section class="sec" id="workbench">
+  <p class="sec-tag">02 / MAIN WORKBENCH · 1440 × 900</p>
+  <h2>主工作台</h2>
+  <p class="sec-desc">
+    经典桌面三段式布局：顶部导航 44 · 中部三栏（媒体库 280 / 预览区弹性 / 检查器 296）· 底部时间线 272。
+    预览区吸收剩余宽度，画面按 16:9 等比缩放。金色仅出现在导出按钮、播放头与当前选中片段上。
+    勾选「显示布局尺寸」可看到各区域的边界。
+  </p>
+
+  <div class="sec-body">
+    <div class="stage-wrap">
+      <div class="stage-bar">
+        <span class="lbl"><b>FrameTale</b> · 1440 × 900 · 空项目之外的工作态</span>
+        <span class="spacer"></span>
+        <label><input type="checkbox" id="toggle-boxes"> 显示布局尺寸</label>
+        <label><input type="checkbox" id="toggle-fit" checked> 适应窗口</label>
+      </div>
+      <div class="stage-viewport" id="viewport">
+        <div class="stage-scaler" id="scaler">
+
+          <!-- ============ APP ============ -->
+          <div class="app" id="app"
+               data-box-label=""
+               >
+            <!-- ---------- 顶部导航 ---------- -->
+            <div class="nav" data-box-label="TopNav 1440 × 44">
+              <div class="nav-left">
+                <svg class="logo"><use href="#i-logo"/></svg>
+                <span class="wordmark">FrameTale</span>
+                <i class="vdiv"></i>
+                <button class="nav-item">文件</button>
+                <button class="nav-item">编辑</button>
+                <button class="nav-item">项目</button>
+                <button class="nav-item">时间线</button>
+                <button class="nav-item">视图</button>
+                <button class="nav-item">帮助</button>
+              </div>
+              <div class="nav-spacer"></div>
+              <div class="nav-right">
+                <button class="ibtn" title="撤销　Ctrl+Z"><svg><use href="#i-undo"/></svg></button>
+                <button class="ibtn" title="重做　Ctrl+Y"><svg><use href="#i-redo"/></svg></button>
+                <i class="vdiv"></i>
+                <button class="btn btn-secondary" title="保存　Ctrl+S">
+                  <svg><use href="#i-save"/></svg>保存
+                </button>
+                <button class="btn btn-primary" title="导出视频　Ctrl+E">
+                  <svg><use href="#i-export"/></svg>导出视频
+                </button>
+              </div>
+              <div class="caption">
+                <button class="cap"><svg><use href="#i-min"/></svg></button>
+                <button class="cap"><svg><use href="#i-max"/></svg></button>
+                <button class="cap cap-close"><svg><use href="#i-cap-close"/></svg></button>
+              </div>
+            </div>
+
+            <!-- ---------- 媒体库 ---------- -->
+            <aside class="media" data-box-label="MediaLibrary 280 × 584">
+              <div class="panel-head">
+                <h2>媒体库</h2>
+                <button class="btn btn-secondary btn-sm">
+                  <svg><use href="#i-import"/></svg>导入素材
+                </button>
+              </div>
+
+              <div class="search">
+                <svg class="ic"><use href="#i-search"/></svg>
+                <span class="ph">搜索素材</span>
+                <span class="spacer"></span>
+                <kbd>Ctrl F</kbd>
+              </div>
+
+              <div class="tabs" role="tablist">
+                <button class="tab is-active" role="tab">全部</button>
+                <button class="tab" role="tab">视频</button>
+                <button class="tab" role="tab">音频</button>
+                <button class="tab" role="tab">图片</button>
+              </div>
+
+              <hr class="rule">
+
+              <div class="asset-grid">
+                <article class="asset is-selected t-video">
+                  <div class="thumb"><svg><use href="#i-film"/></svg></div>
+                  <div class="name">海边日落.mp4</div>
+                  <div class="meta">00:12 · 1080p</div>
+                </article>
+                <article class="asset t-video">
+                  <div class="thumb"><svg><use href="#i-film"/></svg></div>
+                  <div class="name">城市航拍.mp4</div>
+                  <div class="meta">00:19 · 4K</div>
+                </article>
+                <article class="asset t-video">
+                  <div class="thumb"><svg><use href="#i-film"/></svg></div>
+                  <div class="name">人物特写.mp4</div>
+                  <div class="meta">00:27 · 1080p</div>
+                </article>
+                <article class="asset t-image">
+                  <div class="thumb"><svg><use href="#i-image"/></svg></div>
+                  <div class="name">片尾标题.png</div>
+                  <div class="meta">图片 · 1080p</div>
+                </article>
+                <article class="asset t-audio">
+                  <div class="thumb"><svg><use href="#i-audio"/></svg></div>
+                  <div class="name">背景音乐.mp3</div>
+                  <div class="meta">01:12 · 立体声</div>
+                </article>
+                <article class="asset t-audio">
+                  <div class="thumb"><svg><use href="#i-audio"/></svg></div>
+                  <div class="name">环境音.wav</div>
+                  <div class="meta">00:08 · 立体声</div>
+                </article>
+              </div>
+
+              <p class="grid-hint">向下滚动查看全部 12 项</p>
+            </aside>
+
+            <!-- ---------- 预览区 ---------- -->
+            <main class="preview" data-box-label="Preview 864 × 584">
+              <div class="canvas">
+                <span class="canvas-info">1920 × 1080 · 30 fps · 预览</span>
+                <div class="frame">
+                  <div class="frame-inner">
+                    <svg><use href="#i-film"/></svg>
+                    <span>VIDEO FRAME 16:9</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="transport" data-box-label="Transport 864 × 56">
+                <div class="tp-left">
+                  <span class="tc-now">00:00:36:12</span>
+                  <span class="tc-total">/ 00:03:45:06</span>
+                </div>
+                <div class="tp-center">
+                  <button class="ibtn" title="上一帧　←"><svg><use href="#i-frame-prev"/></svg></button>
+                  <button class="btn-play" title="播放 / 暂停　Space"><svg><use href="#i-play"/></svg></button>
+                  <button class="ibtn" title="下一帧　→"><svg><use href="#i-frame-next"/></svg></button>
+                </div>
+                <div class="tp-right">
+                  <button class="ibtn" title="音量"><svg><use href="#i-volume"/></svg></button>
+                  <button class="dropdown">16:9<svg><use href="#i-chevron-down"/></svg></button>
+                  <button class="dropdown" style="font-family:var(--font-ui)">适应窗口<svg><use href="#i-chevron-down"/></svg></button>
+                </div>
+              </div>
+            </main>
+
+            <!-- ---------- 属性检查器 ---------- -->
+            <aside class="inspector" data-box-label="Inspector 296 × 584">
+              <div class="insp-head">
+                <h2>属性</h2>
+                <button class="ibtn"><svg><use href="#i-more"/></svg></button>
+              </div>
+
+              <div class="obj">
+                <div class="mini"></div>
+                <div class="ox">
+                  <div class="on">人物特写.mp4</div>
+                  <div class="ot">视频片段 · V1 轨道</div>
+                </div>
+              </div>
+
+              <section class="prop-group">
+                <h3>视频信息</h3>
+                <dl class="prop-row"><dt>分辨率</dt><dd>1920 × 1080</dd></dl>
+                <dl class="prop-row"><dt>帧率</dt><dd>30 fps</dd></dl>
+                <dl class="prop-row"><dt>编码</dt><dd>H.264 · MP4</dd></dl>
+              </section>
+
+              <hr class="rule-faint">
+
+              <section class="prop-group">
+                <h3>音频信息</h3>
+                <dl class="prop-row"><dt>声道</dt><dd class="zh">立体声 2.0</dd></dl>
+                <dl class="prop-row"><dt>采样率</dt><dd>48 kHz</dd></dl>
+                <div class="prop-row">
+                  <dt>音量</dt>
+                  <div class="slider" style="--fill:80%">
+                    <input type="range" min="0" max="100" value="80" aria-label="音量">
+                    <i></i>
+                  </div>
+                  <span class="val">80%</span>
+                </div>
+              </section>
+
+              <hr class="rule-faint">
+
+              <section class="prop-group">
+                <h3>片段位置</h3>
+                <dl class="prop-row"><dt>起始时间</dt><dd>00:00:43:00</dd></dl>
+                <dl class="prop-row"><dt>结束时间</dt><dd>00:01:10:00</dd></dl>
+                <dl class="prop-row"><dt>时长</dt><dd>00:00:27:00</dd></dl>
+              </section>
+
+              <hr class="rule-faint">
+
+              <section class="prop-group">
+                <h3>入点 / 出点</h3>
+                <dl class="prop-row"><dt>入点</dt><dd>00:00:00:00</dd></dl>
+                <dl class="prop-row"><dt>出点</dt><dd>00:00:27:00</dd></dl>
+              </section>
+
+              <hr class="rule-faint">
+
+              <section class="prop-group">
+                <h3>画面缩放与适配</h3>
+                <dl class="prop-row"><dt>缩放</dt><dd>100%</dd></dl>
+                <dl class="prop-row"><dt>适配方式</dt><dd class="zh">适应窗口</dd></dl>
+              </section>
+            </aside>
+
+            <!-- ---------- 时间线 ---------- -->
+            <footer class="timeline" data-box-label="Timeline 1440 × 272">
+              <div class="tl-bar">
+                <div class="tl-group">
+                  <button class="tl-tool is-active"><svg><use href="#i-cursor"/></svg>选择</button>
+                  <button class="tl-tool"><svg><use href="#i-scissors"/></svg>分割</button>
+                  <button class="tl-tool"><svg><use href="#i-trash"/></svg>删除</button>
+                  <i class="vdiv"></i>
+                  <button class="tl-tool is-on" title="吸附　Ctrl+Shift+S"><svg><use href="#i-magnet"/></svg>吸附</button>
+                </div>
+                <div class="tl-group">
+                  <button class="ibtn"><svg><use href="#i-zoom-out"/></svg></button>
+                  <div class="slider tl-zoom" style="--fill:50%"><input type="range" min="0" max="100" value="50" aria-label="时间线缩放"><i></i></div>
+                  <button class="ibtn"><svg><use href="#i-zoom-in"/></svg></button>
+                  <span class="zoom-pct">100%</span>
+                  <button class="tl-tool"><svg><use href="#i-fit"/></svg>适应</button>
+                </div>
+                <div class="tl-group">
+                  <button class="tl-tool"><svg><use href="#i-plus"/></svg>添加轨道</button>
+                </div>
+              </div>
+
+              <div class="tl-body">
+                <!-- 轨道头列 -->
+                <div class="tl-headers">
+                  <div class="tl-corner"><span>轨道</span></div>
+
+                  <div class="track-head t-v2">
+                    <svg><use href="#i-film"/></svg>
+                    <span class="tk-name">V2 叠加</span>
+                    <button class="tbtn" title="锁定"><svg><use href="#i-lock"/></svg></button>
+                    <button class="tbtn" title="静音"><svg><use href="#i-mute"/></svg></button>
+                    <button class="tbtn" title="显示"><svg><use href="#i-eye"/></svg></button>
+                  </div>
+
+                  <div class="track-head t-v1">
+                    <svg><use href="#i-film"/></svg>
+                    <span class="tk-name">V1 主视频</span>
+                    <button class="tbtn" title="锁定"><svg><use href="#i-lock"/></svg></button>
+                    <button class="tbtn" title="静音"><svg><use href="#i-mute"/></svg></button>
+                    <button class="tbtn" title="显示"><svg><use href="#i-eye"/></svg></button>
+                  </div>
+
+                  <div class="track-head t-a1 locked">
+                    <svg style="opacity:.4"><use href="#i-audio"/></svg>
+                    <span class="tk-name">A1 音频</span>
+                    <button class="tbtn is-on" title="已锁定"><svg><use href="#i-lock"/></svg></button>
+                    <button class="tbtn is-on" title="已静音" style="color:var(--warning)"><svg><use href="#i-mute"/></svg></button>
+                    <button class="tbtn" title="显示"><svg><use href="#i-eye"/></svg></button>
+                  </div>
+
+                  <div class="tl-foot"><span>3 条轨道</span></div>
+                </div>
+
+                <!-- 轨道内容区 -->
+                <div class="tl-lanes">
+
+                  <!-- 刻度 -->
+                  <div class="ruler">
+                    <div class="tick-minor"></div>
+                    <div class="tick-major"></div>
+                    <span class="rl" style="left:5px">00:00</span>
+                    <span class="rl" style="left:165px">00:10</span>
+                    <span class="rl" style="left:325px">00:20</span>
+                    <span class="rl" style="left:485px">00:30</span>
+                    <span class="rl" style="left:645px">00:40</span>
+                    <span class="rl" style="left:805px">00:50</span>
+                    <span class="rl" style="left:965px">01:00</span>
+                    <span class="rl" style="left:1125px">01:10</span>
+                  </div>
+
+                  <!-- V2 -->
+                  <div class="lane l-v2">
+                    <div class="clip image" style="left:520px;width:260px;top:4px;height:48px">
+                      <div class="bar"></div>
+                      <span class="clip-name">字幕条.png</span>
+                    </div>
+                    <div class="clip image" style="left:900px;width:180px;top:4px;height:48px">
+                      <div class="bar"></div>
+                      <span class="clip-name">水印.png</span>
+                    </div>
+                  </div>
+
+                  <!-- V1 -->
+                  <div class="lane l-v1">
+                    <div class="clip video" style="left:0;width:384px;top:4px;height:64px">
+                      <div class="bar"></div><div class="film"></div>
+                      <span class="clip-name">海边日落.mp4</span>
+                    </div>
+                    <div class="clip video" style="left:388px;width:304px;top:4px;height:64px">
+                      <div class="bar"></div><div class="film"></div>
+                      <span class="clip-name">城市航拍.mp4</span>
+                    </div>
+                    <div class="clip video is-selected" style="left:696px;width:432px;top:4px;height:64px">
+                      <div class="bar"></div><div class="film"></div>
+                      <span class="clip-name">人物特写.mp4</span>
+                      <b class="handle l"></b><b class="handle r"></b>
+                    </div>
+                    <div class="clip image" style="left:1132px;width:136px;top:4px;height:64px">
+                      <div class="bar"></div>
+                      <span class="clip-name">片尾标题.png</span>
+                    </div>
+                  </div>
+
+                  <!-- A1 -->
+                  <div class="lane l-a1">
+                    <div class="clip audio" style="left:0;width:1136px;top:4px;height:48px">
+                      <div class="bar"></div>
+                      <div class="wave"><i></i><i></i><i></i></div>
+                      <span class="clip-name">背景音乐.mp3</span>
+                    </div>
+                    <div class="clip audio" style="left:1140px;width:128px;top:4px;height:48px">
+                      <div class="bar"></div>
+                      <div class="wave"><i></i><i></i><i></i></div>
+                      <span class="clip-name">环境音.wav</span>
+                    </div>
+                  </div>
+
+                  <!-- 横向滚动条 -->
+                  <div class="hscroll"><i></i></div>
+
+                  <!-- 播放头：36 s × 16 px/s = 576 px -->
+                  <div class="playhead" style="left:569px">
+                    <div class="head"></div>
+                    <div class="line"></div>
+                  </div>
+
+                </div>
+              </div>
+            </footer>
+          </div>
+          <!-- ============ /APP ============ -->
+
+        </div>
+      </div>
+    </div>
+
+    <h3 class="sub">尺寸与伸缩<small>Layout Rules</small></h3>
+    <table class="spec">
+      <thead><tr><th>区域</th><th>基准（1440 × 900）</th><th>最小</th><th>伸缩规则</th></tr></thead>
+      <tbody>
+        <tr><td class="k">顶部导航</td><td class="m">1440 × 44</td><td class="n">高 44（固定）</td>
+          <td class="s">菜单项在窄窗口下折叠进「更多」；导出按钮始终可见</td></tr>
+        <tr><td class="k">媒体库</td><td class="m">280 × 584</td><td class="n">宽 220</td>
+          <td class="s">可拖拽调宽 220–360；可折叠为 48 px 图标条</td></tr>
+        <tr><td class="k">预览区</td><td class="m">864 × 584</td><td class="n">宽 480</td>
+          <td class="s">吸收剩余宽度；画面按 16:9 等比缩放，四周保留 24 px</td></tr>
+        <tr><td class="k">属性检查器</td><td class="m">296 × 584</td><td class="n">宽 240</td>
+          <td class="s">可拖拽调宽 240–360；可折叠；内容超长时内部滚动</td></tr>
+        <tr><td class="k">时间线</td><td class="m">1440 × 272</td><td class="n">高 180</td>
+          <td class="s">高度可调 180–420；轨道区垂直滚动，刻度固定在顶部</td></tr>
+      </tbody>
+    </table>
+
+    <h3 class="sub">窗口尺寸验证<small>Responsive · 1280 / 1440 / 1600 / 1920</small></h3>
+    <table class="spec">
+      <thead><tr><th>窗口</th><th>媒体库</th><th>预览区</th><th>属性检查器</th><th>时间线高</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td class="k">1280 × 720</td><td class="n">240</td><td class="n">744</td><td class="n">296</td><td class="n">240</td>
+          <td class="s">最小可用；面板内边距降为 12</td></tr>
+        <tr><td class="k">1440 × 900</td><td class="n">280</td><td class="n">864</td><td class="n">296</td><td class="n">272</td>
+          <td class="s">设计基准</td></tr>
+        <tr><td class="k">1600 × 900</td><td class="n">280</td><td class="n">1024</td><td class="n">296</td><td class="n">272</td>
+          <td class="s">预览区吸收全部增量</td></tr>
+        <tr><td class="k">1920 × 1080</td><td class="n">320</td><td class="n">1224</td><td class="n">376</td><td class="n">320</td>
+          <td class="s">面板与轨道同步放大，密度不变</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+
+<!-- ======================= 03 组件系统 ======================= -->
+<section class="sec" id="components">
+  <p class="sec-tag">03 / COMPONENT SYSTEM</p>
+  <h2>组件系统</h2>
+  <p class="sec-desc">
+    19 类组件共用同一套颜色、间距、圆角与字体。下列示例均为可交互的真实 HTML，
+    可直接用浏览器 DevTools 检查盒模型与状态色。按钮必须覆盖默认 / 悬停 / 按下 / 禁用 / 加载五态。
+  </p>
+
+  <div class="sec-body">
+
+    <h3 class="sub">Button<small>h 28 · r 6 · px 12 · icon 16</small></h3>
+
+    <div class="demo-block">
+      <div class="demo-row">
+        <span class="demo-label">PRIMARY —— 全窗口唯一的主操作入口</span>
+        <button class="btn btn-primary">默认</button>
+        <button class="btn btn-primary" style="background:var(--accent-hover)">悬停</button>
+        <button class="btn btn-primary" style="background:var(--accent-pressed)">按下</button>
+        <button class="btn btn-primary" disabled>禁用</button>
+        <button class="btn btn-primary is-loading" disabled>
+          <svg class="spin"><use href="#i-spinner"/></svg>加载
+        </button>
+      </div>
+
+      <div class="demo-row">
+        <span class="demo-label">SECONDARY —— 次要操作</span>
+        <button class="btn btn-secondary">默认</button>
+        <button class="btn btn-secondary" style="background:var(--bg-hover);border-color:var(--border-strong)">悬停</button>
+        <button class="btn btn-secondary" style="background:var(--bg-pressed)">按下</button>
+        <button class="btn btn-secondary" disabled>禁用</button>
+        <button class="btn btn-secondary is-loading" disabled>
+          <svg class="spin" style="color:var(--text-secondary)"><use href="#i-spinner"/></svg>加载
+        </button>
+      </div>
+
+      <div class="demo-row">
+        <span class="demo-label">GHOST / DANGER —— 工具栏内操作 / 破坏性确认</span>
+        <button class="btn btn-ghost">默认</button>
+        <button class="btn btn-ghost" style="background:var(--bg-panel-2);color:var(--text-primary)">悬停</button>
+        <button class="btn btn-ghost" style="background:var(--bg-pressed);color:var(--text-primary)">按下</button>
+        <button class="btn btn-danger">删除</button>
+      </div>
+    </div>
+
+    <h3 class="sub">IconButton / Tooltip<small>28 × 28 · r 6 · icon 16</small></h3>
+    <div class="demo-row">
+      <span class="demo-label">默认 / 悬停 / 按下 / 禁用 / 激活</span>
+      <button class="ibtn"><svg><use href="#i-settings"/></svg></button>
+      <button class="ibtn" style="background:var(--bg-panel-2);color:var(--text-primary)"><svg><use href="#i-settings"/></svg></button>
+      <button class="ibtn" style="background:var(--bg-pressed);color:var(--text-primary)"><svg><use href="#i-settings"/></svg></button>
+      <button class="ibtn" disabled><svg><use href="#i-settings"/></svg></button>
+      <button class="ibtn is-active"><svg><use href="#i-settings"/></svg></button>
+    </div>
+
+    <h3 class="sub">Input / SearchBox<small>h 36 · r 6 · px 12</small></h3>
+    <div class="demo-row" style="gap:16px">
+      <div class="field">
+        <label>默认</label>
+        <div class="input">项目名称</div>
+      </div>
+      <div class="field">
+        <label>聚焦</label>
+        <div class="input is-focus">海边旅行 Vlog 2<span class="caret"></span></div>
+      </div>
+      <div class="field">
+        <label>错误</label>
+        <div class="input is-error">海边旅行 / Vlog 2</div>
+        <span class="err">项目名称不能包含 / \ : * ? &quot; &lt; &gt; |</span>
+      </div>
+      <div class="field">
+        <label>禁用</label>
+        <div class="input" aria-disabled="true" style="background:var(--bg-primary);border-color:var(--border-faint);color:var(--text-disabled)">只读内容</div>
+      </div>
+    </div>
+
+    <h3 class="sub">Tabs / Dropdown<small>h 28 / 32 · r 6 · py 2</small></h3>
+    <div class="demo-row" style="gap:24px">
+      <div class="tabs" style="width:340px">
+        <button class="tab is-active">全部</button>
+        <button class="tab">视频</button>
+        <button class="tab">音频</button>
+        <button class="tab">图片</button>
+      </div>
+      <button class="dropdown">1920 × 1080<svg><use href="#i-chevron-down"/></svg></button>
+      <button class="dropdown" style="border-color:var(--accent);border-width:1.5px">1920 × 1080<svg style="color:var(--accent)"><use href="#i-chevron-down"/></svg></button>
+    </div>
+
+    <h3 class="sub">Menu<small>item h 28 · list r 6 · py 4</small></h3>
+    <div class="demo-row" style="align-items:flex-start">
+      <div class="menu">
+        <div class="menu-item" style="background:var(--bg-pressed)">
+          <span>新建项目</span><span class="sp"></span><kbd>Ctrl + N</kbd>
+        </div>
+        <div class="menu-item"><span>打开项目</span><span class="sp"></span><kbd>Ctrl + O</kbd></div>
+        <div class="menu-item"><span>保存工程</span><span class="sp"></span><kbd>Ctrl + S</kbd></div>
+        <div class="menu-sep"></div>
+        <div class="menu-item"><span>导入素材</span><span class="sp"></span><kbd>Ctrl + I</kbd></div>
+        <div class="menu-item is-disabled"><span>导出视频（时间线为空）</span><span class="sp"></span><kbd>Ctrl + E</kbd></div>
+        <div class="menu-item"><span>打开最近项目</span><span class="sp"></span>
+          <svg class="chev"><use href="#i-chevron-right"/></svg></div>
+      </div>
+
+      <div class="menu" style="width:auto;padding:4px">
+        <div class="menu-item" style="background:var(--bg-pressed)">
+          <svg><use href="#i-check"/></svg><span>1920 × 1080</span>
+        </div>
+        <div class="menu-item"><span style="padding-left:24px">3840 × 2160</span></div>
+        <div class="menu-item"><span style="padding-left:24px">1280 × 720</span></div>
+        <div class="menu-item is-disabled"><span style="padding-left:24px">自定义…（需先启用高级模式）</span></div>
+      </div>
+    </div>
+
+    <h3 class="sub">ProgressBar / Slider<small>bar h 3 / 6 · knob 12</small></h3>
+    <div class="demo-row" style="flex-direction:column;align-items:stretch;gap:14px">
+      <div>
+        <span class="demo-label">进行中 62% / 完成 / 失败</span>
+        <div class="pbar" style="margin-top:8px"><i style="width:62%"></i></div>
+      </div>
+      <div class="pbar ok"><i style="width:100%"></i></div>
+      <div class="pbar bad"><i style="width:100%"></i></div>
+      <div style="display:flex;gap:20px;align-items:center;margin-top:6px">
+        <div class="slider" style="--fill:50%;width:180px"><input type="range" min="0" max="100" value="50"><i></i></div>
+        <div class="slider" style="--fill:50%;width:180px;opacity:.45"><input type="range" min="0" max="100" value="50" disabled><i></i></div>
+      </div>
+    </div>
+
+    <h3 class="sub">Toast<small>r 8 · p 10 · 宽 320</small></h3>
+    <div class="demo-row" style="flex-direction:column;align-items:flex-start;gap:10px">
+      <div class="toast">
+        <svg style="color:var(--success)"><use href="#i-check"/></svg>
+        <div class="tb"><div class="tt">已保存</div><div class="td">刚刚 · 14:20</div></div>
+      </div>
+      <div class="toast">
+        <svg style="color:var(--info)"><use href="#i-info"/></svg>
+        <div class="tb"><div class="tt">已导入 3 个素材</div><div class="td">2 个视频 · 1 个音频</div></div>
+      </div>
+      <div class="toast">
+        <svg style="color:var(--warning)"><use href="#i-warning"/></svg>
+        <div class="tb"><div class="tt">2 个素材丢失</div><div class="td">时间线中存在离线片段</div></div>
+        <span class="ta">查看</span>
+      </div>
+      <div class="toast e-danger">
+        <svg style="color:var(--danger)"><use href="#i-error"/></svg>
+        <div class="tb"><div class="tt">导出失败</div><div class="td">磁盘空间不足</div></div>
+        <span class="ta">重试</span>
+      </div>
+    </div>
+
+    <h3 class="sub">EmptyState<small>icon 24 · title 13 · desc 11</small></h3>
+    <div class="spec-grid">
+      <div class="empty">
+        <svg><use href="#i-film"/></svg>
+        <b>时间线为空</b>
+        <span>从媒体库拖拽素材到此处，或按 Ctrl + I 导入</span>
+      </div>
+      <div class="empty">
+        <svg><use href="#i-sliders"/></svg>
+        <b>未选中任何对象</b>
+        <span>选择片段以查看它的视频、音频与位置属性</span>
+      </div>
+      <div class="empty">
+        <svg><use href="#i-search"/></svg>
+        <b>没有匹配「海边」的素材</b>
+        <span>尝试其他关键词，或清空搜索条件</span>
+      </div>
+    </div>
+
+    <h3 class="sub">TimelineClip<small>r 4 · bar 3 · 名称 11</small></h3>
+    <div class="demo-row" style="flex-direction:column;align-items:stretch;gap:8px;background:#1A1D22">
+      <div style="position:relative;height:44px">
+        <div class="clip video" style="left:0;width:260px;top:0;height:44px">
+          <div class="bar"></div><div class="film"></div><span class="clip-name">海边日落.mp4</span>
+        </div>
+        <div class="clip video is-selected" style="left:272px;width:260px;top:0;height:44px">
+          <div class="bar"></div><div class="film"></div><span class="clip-name">人物特写.mp4</span>
+          <b class="handle l"></b><b class="handle r"></b>
+        </div>
+      </div>
+      <div style="position:relative;height:44px">
+        <div class="clip audio" style="left:0;width:260px;top:0;height:44px">
+          <div class="bar"></div><div class="wave"><i></i><i></i><i></i></div>
+          <span class="clip-name">背景音乐.mp3</span>
+        </div>
+        <div class="clip image" style="left:272px;width:260px;top:0;height:44px">
+          <div class="bar"></div><span class="clip-name">片尾标题.png</span>
+        </div>
+        <div class="clip is-missing" style="left:544px;width:260px;top:0;height:44px">
+          <div class="bar"></div><span class="clip-name">生日蛋糕特写.mp4 · 离线</span>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+
+<!-- ======================= 04 状态设计 ======================= -->
+<section class="sec" id="states">
+  <p class="sec-tag">04 / STATES</p>
+  <h2>状态设计</h2>
+  <p class="sec-desc">
+    每个异步操作都必须有进行中、成功、失败三态；每个数据面板都必须有空、加载、错误三态。
+    破坏性操作一律提供撤销或二次确认。
+  </p>
+
+  <div class="sec-body">
+
+    <h3 class="sub">导入进度<small>Import · 内联在媒体库内</small></h3>
+    <div class="card" style="padding:14px;max-width:400px">
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <div class="empty" style="min-height:76px;padding:14px;border-style:dashed;gap:6px">
+          <svg style="width:16px;height:16px"><use href="#i-import"/></svg>
+          <span>拖拽文件到此处，或点击导入素材</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:12px">
+          <b style="font-weight:500">正在导入 2 / 4</b>
+          <span style="color:var(--text-secondary);font-size:11px">取消全部</span>
+        </div>
+
+        <div style="padding:8px;border-radius:6px;background:var(--bg-input);display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;justify-content:space-between;font-size:12px">
+            <span>海边日落.mp4</span><span style="color:var(--success);font-size:11px">已完成</span>
+          </div>
+          <div class="pbar ok" style="height:3px"><i style="width:100%"></i></div>
+        </div>
+
+        <div style="padding:8px;border-radius:6px;background:var(--bg-input);display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;justify-content:space-between;font-size:12px">
+            <span>城市航拍.mp4</span><span class="num" style="font-size:11px">62%</span>
+          </div>
+          <div class="pbar" style="height:3px"><i style="width:62%"></i></div>
+        </div>
+
+        <div style="padding:8px;border-radius:6px;background:var(--bg-input);display:flex;justify-content:space-between;font-size:12px">
+          <span style="color:var(--text-secondary)">人物特写.mp4</span>
+          <span style="color:var(--text-disabled);font-size:11px">等待中</span>
+        </div>
+
+        <div style="padding:8px;border-radius:6px;background:var(--bg-input);border:1px solid var(--danger);display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;justify-content:space-between;font-size:12px">
+            <span>旧版工程.mov</span><span style="color:var(--danger);font-size:11px;font-weight:500">失败</span>
+          </div>
+          <div class="pbar bad" style="height:3px"><i style="width:100%"></i></div>
+          <span style="font-size:11px;line-height:16px;color:var(--warning)">
+            编码格式不受支持（ProRes）。请转换为 H.264 后重试。
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="sub">素材丢失<small>Missing Media · 模态阻断</small></h3>
+    <div class="card" style="padding:0;overflow:hidden;max-width:720px">
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:24px 24px 16px">
+        <div style="display:flex;align-items:center;gap:10px">
+          <svg style="width:20px;height:20px;color:var(--warning)"><use href="#i-warning"/></svg>
+          <h4 style="font-size:20px;font-weight:600">2 个素材丢失</h4>
+        </div>
+        <button class="ibtn"><svg><use href="#i-close"/></svg></button>
+      </div>
+      <div style="padding:0 24px 24px;display:flex;flex-direction:column;gap:12px">
+        <p style="font-size:13px;line-height:20px;color:var(--text-secondary)">
+          以下素材在原位置找不到，片段已在时间线中标记为离线。重新链接到新位置，或将它们从项目中移除。
+        </p>
+
+        <div style="display:flex;align-items:center;gap:12px;padding:12px;border-radius:6px;background:var(--bg-input);border:1px solid var(--border)">
+          <div style="width:56px;height:32px;border-radius:3px;background:#2B3038;display:grid;place-items:center;flex:none">
+            <svg style="width:14px;height:14px;color:var(--text-disabled)"><use href="#i-image"/></svg>
+          </div>
+          <div style="flex:1;min-width:0">
+            <div style="font-size:13px;font-weight:500">生日蛋糕特写.mp4</div>
+            <div class="num" style="font-size:11px;color:var(--text-disabled)">E:\素材\生日派对\生日蛋糕特写.mp4</div>
+          </div>
+          <button class="btn btn-secondary btn-sm"><svg><use href="#i-link"/></svg>定位文件</button>
+          <button class="btn btn-ghost btn-sm" style="color:var(--danger)">移除</button>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:12px;padding:12px;border-radius:6px;background:var(--bg-input);border:1px solid var(--border)">
+          <div style="width:56px;height:32px;border-radius:3px;background:#2B3038;display:grid;place-items:center;flex:none">
+            <svg style="width:14px;height:14px;color:var(--text-disabled)"><use href="#i-film"/></svg>
+          </div>
+          <div style="flex:1;min-width:0">
+            <div style="font-size:13px;font-weight:500">蜡烛吹灭.mov</div>
+            <div class="num" style="font-size:11px;color:var(--text-disabled)">E:\素材\生日派对\蜡烛吹灭.mov</div>
+          </div>
+          <button class="btn btn-secondary btn-sm"><svg><use href="#i-link"/></svg>定位文件</button>
+          <button class="btn btn-ghost btn-sm" style="color:var(--danger)">移除</button>
+        </div>
+
+        <p style="font-size:12px;line-height:18px;color:var(--text-disabled)">
+          自动查找会在原目录与工程文件所在目录按文件名匹配；也可手动定位到任意位置。
+        </p>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;
+                  padding:16px 24px;border-top:1px solid var(--border)">
+        <button class="btn btn-ghost btn-sm" style="color:var(--danger);padding:0 14px">移除全部丢失素材</button>
+        <div style="display:flex;gap:10px">
+          <button class="btn btn-secondary"><svg><use href="#i-refresh"/></svg>自动查找</button>
+          <button class="btn btn-secondary">稍后处理</button>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="sub">导出进度 / 结果<small>Export · 模态承载全流程</small></h3>
+    <div class="spec-grid">
+      <div class="card" style="padding:0;overflow:hidden">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:20px 20px 12px">
+          <h4 style="font-size:20px;font-weight:600">正在导出</h4>
+          <button class="ibtn"><svg><use href="#i-close"/></svg></button>
+        </div>
+        <div style="padding:0 20px 20px;display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;align-items:center;gap:12px">
+            <div style="width:72px;height:40px;border-radius:4px;background:linear-gradient(135deg,#22303C,#33465A);flex:none"></div>
+            <div style="min-width:0">
+              <div style="font-size:13px;font-weight:500">海边旅行 Vlog.mp4</div>
+              <div class="num" style="font-size:11px;color:var(--text-disabled)">1920 × 1080 · 30 fps · H.264</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:flex-end;justify-content:space-between">
+            <span class="num" style="font-size:32px;line-height:1;font-weight:600;color:var(--accent)">68%</span>
+            <span class="num" style="font-size:12px;color:var(--text-secondary)">正在编码 · 00:02:33 / 00:03:45</span>
+          </div>
+          <div class="pbar"><i style="width:68%"></i></div>
+          <div style="display:flex;gap:10px">
+            <div style="flex:1;padding:10px;border-radius:6px;background:var(--bg-input)">
+              <div style="font-size:11px;color:var(--text-secondary)">已用时</div>
+              <div class="num" style="font-size:14px;font-weight:500">00:00:27</div>
+            </div>
+            <div style="flex:1;padding:10px;border-radius:6px;background:var(--bg-input)">
+              <div style="font-size:11px;color:var(--text-secondary)">预计剩余</div>
+              <div class="num" style="font-size:14px;font-weight:500">00:00:13</div>
+            </div>
+            <div style="flex:1;padding:10px;border-radius:6px;background:var(--bg-input)">
+              <div style="font-size:11px;color:var(--text-secondary)">编码速度</div>
+              <div class="num" style="font-size:14px;font-weight:500">5.6×</div>
+            </div>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;
+                    padding:14px 20px;border-top:1px solid var(--border)">
+          <button class="btn btn-ghost btn-sm" style="color:var(--danger)">取消导出</button>
+          <button class="btn btn-secondary">最小化到后台</button>
+        </div>
+      </div>
+
+      <div class="card" style="padding:0;overflow:hidden">
+        <div style="display:flex;align-items:center;gap:12px;padding:20px 20px 12px">
+          <svg style="width:28px;height:28px;color:var(--danger)"><use href="#i-error"/></svg>
+          <h4 style="font-size:20px;font-weight:600">导出失败</h4>
+        </div>
+        <div style="padding:0 20px 20px;display:flex;flex-direction:column;gap:12px">
+          <div style="padding:12px;border-radius:6px;background:var(--bg-input);border:1px solid var(--danger)">
+            <div style="font-size:13px;font-weight:500;margin-bottom:6px">磁盘空间不足</div>
+            <div style="font-size:12px;line-height:18px;color:var(--text-secondary)">
+              写入 D:\Projects\FrameTale\海边旅行 Vlog.mp4 时出错。输出中断于 00:02:33，已生成的片段文件不完整。
+            </div>
+          </div>
+          <p style="font-size:12px;line-height:18px;color:var(--text-disabled)">
+            建议：释放至少 200 MB 磁盘空间后重试，或将输出路径更改到其他磁盘。
+          </p>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:10px;
+                    padding:14px 20px;border-top:1px solid var(--border)">
+          <button class="btn btn-secondary">更改输出路径</button>
+          <button class="btn btn-primary">重试</button>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="sub">保存状态<small>Save · 标题栏圆点是唯一的未保存指示</small></h3>
+    <div class="spec-grid">
+      <div class="card">
+        <div style="display:flex;align-items:center;gap:8px;padding:12px;border-radius:8px;
+                    background:var(--bg-primary);border:1px solid var(--border)">
+          <span style="width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none"></span>
+          <span style="font-size:12px">海边旅行 Vlog · 有未保存的更改</span>
+        </div>
+        <p style="margin-top:10px">未保存时标题栏左侧显示金色圆点，保存成功后立即消失。</p>
+      </div>
+      <div class="card">
+        <div class="toast" style="width:100%;margin-bottom:10px">
+          <svg class="spin" style="color:var(--accent)"><use href="#i-spinner"/></svg>
+          <div class="tb"><div class="tt">正在保存…</div><div class="td">海边旅行 Vlog.ftproj</div></div>
+        </div>
+        <div class="toast" style="width:100%;margin-bottom:10px">
+          <svg style="color:var(--success)"><use href="#i-check"/></svg>
+          <div class="tb"><div class="tt">已保存</div><div class="td">刚刚 · 14:20</div></div>
+        </div>
+        <div class="toast e-danger" style="width:100%">
+          <svg style="color:var(--danger)"><use href="#i-error"/></svg>
+          <div class="tb"><div class="tt">保存失败</div><div class="td">目标磁盘不可写，工程仍保留在内存中</div></div>
+          <span class="ta">重试</span>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="sub">剪辑交互<small>Trim / Split / Move / Delete</small></h3>
+    <div class="spec-grid">
+      <div class="card" style="padding:0;overflow:hidden">
+        <div style="padding:14px 16px 8px;font-size:12px;color:var(--text-secondary)">裁剪 · 原范围虚线保留，浮层显示差值</div>
+        <div style="position:relative;height:96px;background:#1A1D22;margin:0 16px 16px;border-radius:6px">
+          <div class="clip video" style="left:16px;width:150px;top:22px;height:52px">
+            <div class="bar"></div><div class="film"></div>
+          </div>
+          <div style="position:absolute;left:166px;top:22px;width:60px;height:52px;border-radius:4px;
+                      border:1px dashed var(--accent);background:rgba(46,58,74,.28)"></div>
+          <div style="position:absolute;left:160px;top:22px;width:8px;height:52px;border-radius:2px;background:var(--accent)"></div>
+          <div style="position:absolute;left:120px;top:0;padding:2px 8px;border-radius:4px;
+                      background:var(--accent);color:var(--text-inverse);
+                      font-family:var(--font-mono);font-size:11px">−00:00:02:04</div>
+        </div>
+      </div>
+
+      <div class="card" style="padding:0;overflow:hidden">
+        <div style="padding:14px 16px 8px;font-size:12px;color:var(--text-secondary)">分割 · 播放头处出现金色分割线</div>
+        <div style="position:relative;height:96px;background:#1A1D22;margin:0 16px 16px;border-radius:6px">
+          <div class="clip video" style="left:16px;width:230px;top:22px;height:52px">
+            <div class="bar"></div><div class="film"></div>
+          </div>
+          <div style="position:absolute;left:145px;top:12px;width:2px;height:72px;background:var(--accent)"></div>
+          <div style="position:absolute;left:139px;top:2px;width:14px;height:14px;background:var(--accent);
+                      clip-path:polygon(0 0,100% 0,100% 46%,50% 96%,0 46%)"></div>
+        </div>
+      </div>
+
+      <div class="card" style="padding:0;overflow:hidden">
+        <div style="padding:14px 16px 8px;font-size:12px;color:var(--text-secondary)">移动 · 原位残影 + 落点金色指示线</div>
+        <div style="position:relative;height:96px;background:#1A1D22;margin:0 16px 16px;border-radius:6px">
+          <div class="clip video" style="left:16px;width:110px;top:22px;height:52px;opacity:.35;border-style:dashed">
+            <div class="bar"></div>
+          </div>
+          <div class="clip video" style="left:110px;width:110px;top:22px;height:52px;border-color:var(--accent);border-width:2px">
+            <div class="bar"></div><div class="film"></div>
+          </div>
+          <div style="position:absolute;left:108px;top:12px;width:2px;height:72px;background:var(--accent)"></div>
+        </div>
+      </div>
+
+      <div class="card" style="padding:0;overflow:hidden">
+        <div style="padding:14px 16px 8px;font-size:12px;color:var(--text-secondary)">删除 · 可撤销，5 秒内可恢复</div>
+        <div style="position:relative;height:96px;background:#1A1D22;margin:0 16px 16px;border-radius:6px">
+          <div class="clip is-missing" style="left:16px;width:230px;top:22px;height:52px"></div>
+          <div style="position:absolute;left:56px;bottom:6px;display:flex;align-items:center;gap:8px;
+                      padding:3px 10px;border-radius:6px;background:var(--bg-panel-2);
+                      border:1px solid var(--border);font-size:11px">
+            已删除「城市航拍」<span style="color:var(--accent);font-weight:500">撤销</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+
+<!-- ======================= 05 布局规格 ======================= -->
+<section class="sec" id="specs">
+  <p class="sec-tag">05 / SPECS</p>
+  <h2>布局与可访问性规格</h2>
+  <p class="sec-desc">
+    对比度基于 WCAG 2.1 相对亮度公式计算。禁用态允许低于 AA，但不得承载需要阅读的信息。
+  </p>
+
+  <div class="sec-body">
+    <table class="spec">
+      <thead><tr><th>前景</th><th>背景</th><th>对比度</th><th>结论与适用范围</th></tr></thead>
+      <tbody>
+        <tr><td class="n" style="color:var(--text-primary)">text.primary #E9EAED</td>
+          <td class="n">bg.primary #17191D</td><td class="n ok">14.6 : 1</td>
+          <td class="s"><b class="ok">AAA</b> · 正文与标题可安全使用</td></tr>
+        <tr><td class="n" style="color:var(--text-secondary)">text.secondary #9299A5</td>
+          <td class="n">bg.primary #17191D</td><td class="n ok">6.1 : 1</td>
+          <td class="s"><b class="ok">AA</b> · 标签与元信息可安全使用</td></tr>
+        <tr><td class="n" style="color:var(--text-secondary)">text.secondary #9299A5</td>
+          <td class="n">bg.panel #22262D</td><td class="n ok">5.3 : 1</td>
+          <td class="s"><b class="ok">AA</b> · 面板内标签安全</td></tr>
+        <tr><td class="n" style="color:var(--text-disabled)">text.disabled #5A606B</td>
+          <td class="n">bg.panel #22262D</td><td class="n warn">2.4 : 1</td>
+          <td class="s">仅用于禁用态，不可承载需要阅读的信息</td></tr>
+        <tr><td class="n" style="color:var(--accent)">accent #F0B94A</td>
+          <td class="n">bg.primary #17191D</td><td class="n ok">9.8 : 1</td>
+          <td class="s"><b class="ok">AAA</b> · 播放头、选中描边、导出入口文字</td></tr>
+        <tr><td class="n" style="color:var(--text-inverse)">text.inverse #17191D</td>
+          <td class="n" style="background:var(--accent);color:var(--text-inverse)">accent #F0B94A</td>
+          <td class="n ok">9.8 : 1</td>
+          <td class="s"><b class="ok">AAA</b> · 金色实心按钮上的文字</td></tr>
+      </tbody>
+    </table>
+
+    <h3 class="sub">Windows DPI 缩放<small>100% / 125% / 150% / 175% / 200%</small></h3>
+    <div class="spec-grid">
+      <div class="card"><h4>整体按倍率缩放</h4>
+        <p>所有尺寸以 100% DPI 为基准。显示缩放变化时界面按倍率整体缩放，<b>不做像素级重排</b>，
+           避免同一窗口在两种 DPI 下出现不同布局。</p></div>
+      <div class="card"><h4>1 px 边框</h4>
+        <p>在 150% 及以上缩放时渲染为物理 1 px，避免发虚与粗细不均。GPUI 中建议用
+           <code>px(1.0)</code> 而非 <code>px(1.0) * scale</code>。</p></div>
+      <div class="card"><h4>矢量图标</h4>
+        <p>44 枚图标全部为 SVG 矢量，缩放时不重新栅格化。20 px 与 24 px 档位在高 DPI 下优先使用。</p></div>
+      <div class="card"><h4>片段最小可读宽度</h4>
+        <p>时间线片段最小可读宽度为 <code>48 px</code>（逻辑像素）。低于此值隐藏片段名称，
+           仅保留类型色条与边框。</p></div>
+    </div>
+  </div>
+</section>
+
+
+<!-- ======================= 06 开发对照 ======================= -->
+<section class="sec" id="mapping">
+  <p class="sec-tag">06 / IMPLEMENTATION MAPPING</p>
+  <h2>开发对照</h2>
+  <p class="sec-desc">
+    从本文件的 CSS 结构到 GPUI 元素的对照关系。核心原则：布局用弹性容器表达，
+    尺寸来自令牌，状态由显式状态位驱动，浮层挂到独立顶层容器。
+  </p>
+
+  <div class="sec-body">
+    <table class="spec">
+      <thead><tr><th>HTML / CSS 结构</th><th>GPUI 要素</th><th>关键实现说明</th></tr></thead>
+      <tbody>
+        <tr><td class="n">.app（grid 3 × 3）</td><td class="m">flex column × 3 段</td>
+          <td class="s">导航 / 中部三栏 / 时间线；中部用 <code>flex_row</code>，预览区 <code>flex_1()</code> 吸收余量</td></tr>
+        <tr><td class="n">.btn / .ibtn</td><td class="m">div + Text + svg</td>
+          <td class="s">五态由状态位驱动；加载态必须同时禁用点击</td></tr>
+        <tr><td class="n">.input / .search</td><td class="m">div + 自绘光标</td>
+          <td class="s">需处理 IME 组合态；错误态只改描边色并在其下显示原因</td></tr>
+        <tr><td class="n">.menu / .dropdown</td><td class="m">顶层绝对定位浮层</td>
+          <td class="s">层级必须高于时间线片段；点击外部关闭；子菜单悬停延迟 150 ms</td></tr>
+        <tr><td class="n">.toast</td><td class="m">右上角堆叠容器</td>
+          <td class="s">最多 4 条，超出排队；默认 5 s 消失，带操作时延长至 8 s</td></tr>
+        <tr><td class="n">.clip</td><td class="m">自绘容器</td>
+          <td class="s">left / width 由 <code>time × px_per_sec</code> 换算；两端裁剪手柄命中区 6 px</td></tr>
+        <tr><td class="n">.playhead</td><td class="m">绝对定位竖线 + 头部</td>
+          <td class="s">贯穿刻度与全部轨道；层级高于片段；拖动时预览落后不超过一帧</td></tr>
+        <tr><td class="n">.ruler</td><td class="m">自绘刻度 + 文本</td>
+          <td class="s">次刻度 2 s / 主刻度 10 s，密度随缩放自适应；标签等宽</td></tr>
+        <tr><td class="n">.prop-row</td><td class="m">row + 两个 Text</td>
+          <td class="s">dt 固定 88 px，dd 右对齐且等宽；面板内部滚动而标题不滚动</td></tr>
+        <tr><td class="n">.empty</td><td class="m">居中列容器</td>
+          <td class="s">必须包含「发生了什么」与「下一步做什么」两段文案</td></tr>
+      </tbody>
+    </table>
+
+    <h3 class="sub">关键换算<small>Timeline Math</small></h3>
+    <pre class="code"><i>// 时间线唯一的位置真源：逻辑像素 / 秒</i>
+<b>const PX_PER_SEC: f32 = 16.0;</b>
+
+<i>// 片段几何：left 与 width 都由时间码推导，禁止硬编码</i>
+clip.x     = clip.start_sec <em>*</em> PX_PER_SEC;
+clip.width = clip.duration_sec <em>*</em> PX_PER_SEC;
+
+<i>// 播放头：第 36 秒 → 576 px（视觉线宽 2 px 需左移 1 px）</i>
+playhead.x = playhead_sec <em>*</em> PX_PER_SEC <em>-</em> 1.0;
+
+<i>// 刻度：次刻度 2 s = 32 px，主刻度 10 s = 160 px</i>
+minor_pitch = 2.0 <em>*</em> PX_PER_SEC;
+major_pitch = 10.0 <em>*</em> PX_PER_SEC;
+
+<i>// 缩放：用户改变缩放时只改 PX_PER_SEC，其余全部重算</i>
+<i>// 吸附阈值：6 px → 0.375 s，超过则不吸附</i></pre>
+
+    <h3 class="sub">CSS 与 GPUI 的数值对应<small>Token Mapping</small></h3>
+    <pre class="code"><i>/* ---- CSS ---- */</i>
+<b>:root</b> {
+  --nav-h: 44px;  --media-w: 280px;  --inspector-w: 296px;
+  --timeline-h: 272px;  --track-head-w: 168px;
+  --r-control: 6px;  --r-panel: 8px;  --r-modal: 12px;
+}
+
+<i>// ---- GPUI ----</i>
+<b>const</b> NAV_H: Pixels = px(<em>44.</em>);
+<b>const</b> MEDIA_W: Pixels = px(<em>280.</em>);
+<b>const</b> INSPECTOR_W: Pixels = px(<em>296.</em>);
+<b>const</b> TIMELINE_H: Pixels = px(<em>272.</em>);
+<b>const</b> TRACK_HEAD_W: Pixels = px(<em>168.</em>);
+<b>const</b> R_CONTROL: Pixels = px(<em>6.</em>);
+<b>const</b> R_PANEL: Pixels = px(<em>8.</em>);
+<b>const</b> R_MODAL: Pixels = px(<em>12.</em>);</pre>
+
+    <h3 class="sub">第一版范围边界<small>Out of Scope</small></h3>
+    <div class="spec-grid">
+      <div class="card"><h4>不含高级功能</h4>
+        <p>多机位剪辑、关键帧动画、调色、字幕编辑、音频混音台、插件系统均不在第一版范围内。</p></div>
+      <div class="card"><h4>单时间线导出</h4>
+        <p>导出仅支持单条时间线输出，不含批量导出与任务队列。</p></div>
+      <div class="card"><h4>固定三轨</h4>
+        <p>时间线固定 V2 叠加 / V1 主视频 / A1 音频三条轨道，不支持自定义轨道数量。</p></div>
+      <div class="card"><h4>本地工程</h4>
+        <p>不含云同步、多人协作与在线素材库；工程文件仅保存本地素材引用。</p></div>
+      <div class="card"><h4>仅深色主题</h4>
+        <p>只提供深色主题，强调色固定为品牌金，不提供自定义配色。</p></div>
+      <div class="card"><h4>素材不复制</h4>
+        <p>工程文件只记录剪辑信息，原始素材保持原位引用，导入与删除都不移动源文件。</p></div>
+    </div>
+  </div>
+</section>
+
+<footer class="doc-foot">
+  <p><b>FrameTale 帧语</b> · UI/UX 设计参考实现 · 单文件 HTML，无外部依赖，可离线打开。</p>
+  <p>本文件只表达设计意图与结构，不含业务逻辑。数值与命名与设计稿保持一致，
+     可直接作为 GPUI 实现的视觉基准。</p>
+</footer>
+
+</div>
+
+
+<script>
+/* --------------------------------------------------------------------------
+   舞台缩放：让 1440 × 900 的工作台适配容器宽度（便于在任何屏幕上查看）
+   -------------------------------------------------------------------------- */
+(function () {
+  const viewport = document.getElementById('viewport');
+  const scaler   = document.getElementById('scaler');
+  const app      = document.getElementById('app');
+  const fitChk   = document.getElementById('toggle-fit');
+  const boxChk   = document.getElementById('toggle-boxes');
+
+  const W = 1440, H = 900;
+
+  function layout() {
+    const availW = viewport.clientWidth;
+    if (fitChk.checked) {
+      const s = Math.min(1, availW / W);
+      scaler.style.transform = 'scale(' + s + ')';
+      scaler.style.width = W + 'px';
+      viewport.style.height = (H * s) + 'px';
+    } else {
+      scaler.style.transform = 'none';
+      scaler.style.width = W + 'px';
+      viewport.style.height = H + 'px';
+      viewport.style.overflowX = 'auto';
+    }
+  }
+
+  fitChk.addEventListener('change', layout);
+  boxChk.addEventListener('change', function () {
+    app.classList.toggle('show-boxes', boxChk.checked);
+  });
+  window.addEventListener('resize', layout);
+
+  /* 等字体就绪后再测一次，避免首帧宽度偏差 */
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(layout);
+  }
+  layout();
+})();
+
+/* 滑杆：拖动时同步 --fill，模拟真实反馈 */
+document.querySelectorAll('.slider input[type=range]').forEach(function (inp) {
+  const sync = function () {
+    const pct = ((inp.value - inp.min) / (inp.max - inp.min)) * 100;
+    inp.parentElement.style.setProperty('--fill', pct + '%');
+    const out = inp.parentElement.parentElement.querySelector('.val');
+    if (out) out.textContent = Math.round(pct) + '%';
+  };
+  inp.addEventListener('input', sync);
+  sync();
+});
+</script>
+
+</body>
+</html>
