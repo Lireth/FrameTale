@@ -105,6 +105,15 @@ cargo test
 
 共 38 个单元测试，覆盖：时间码与格式化、FFprobe JSON 解析、媒体库筛选、项目模型与片段路由、项目文件读写、撤销/重做历史、播放时钟与吸附、时间线缩放/刻度/滚动条几何、全局状态流转、文件名清理等。
 
+## 版本与发布
+
+- 版本号与发布规范：[docs/versioning.md](docs/versioning.md)
+- 变更日志：[CHANGELOG.md](CHANGELOG.md)
+- Release 说明模板：[docs/release-notes-template.md](docs/release-notes-template.md)
+- 发版检查单：[docs/release-checklist.md](docs/release-checklist.md)
+
+版本号以 `Cargo.toml` 的 `version` 为唯一来源，界面显示通过 `env!("CARGO_PKG_VERSION")` 读取。
+
 ## 工程结构
 
 ```
