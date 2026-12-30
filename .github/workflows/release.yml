@@ -1,0 +1,230 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已存在的发布 tag（必须为 vX.Y.Z）'
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # 发布前校验：任何一项不符合 docs/versioning.md 即中止，不产生 Release。
+  verify:
+    name: verify-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 1
+
+      - name: Validate tag, Cargo.toml version and CHANGELOG
+        id: check
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag '$TAG' 不符合 vX.Y.Z 三段纯数字规则"
+            exit 1
+          fi
+          python3 - "$TAG" <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          tag = sys.argv[1]
+          version = tag[1:]
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          pkg_version = cargo.get("package", {}).get("version", "")
+          if not re.fullmatch(r"\d+\.\d+\.\d+", pkg_version):
+              sys.exit(f"Cargo.toml version '{pkg_version}' 不符合 X.Y.Z 三段纯数字规则")
+          if pkg_version != version:
+              sys.exit(f"tag {tag} 与 Cargo.toml version {pkg_version} 不一致")
+
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          locked = [p for p in lock.get("package", []) if p.get("name") == "frametale"]
+          if not locked or locked[0].get("version") != version:
+              sys.exit("Cargo.lock 中 frametale 版本与 Cargo.toml 不一致")
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          match = re.search(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              changelog,
+              re.M | re.S,
+          )
+          if not match:
+              sys.exit(f"CHANGELOG.md 缺少 [{version}] 小节")
+          body = match.group(1).strip()
+          for section in ("核心简介", "新增功能", "问题修复", "已知问题"):
+              if not re.search(rf"^### {section}\s*$", body, re.M):
+                  sys.exit(f"CHANGELOG [{version}] 缺少小节：{section}")
+          if "FFmpeg" not in body and "FFprobe" not in body:
+              sys.exit("发布说明未写明 FFmpeg / FFprobe 的提供方式")
+
+          notes = f"# FrameTale v{version}\n\n{body}\n"
+          pathlib.Path("release-notes.md").write_text(notes, encoding="utf-8")
+
+          # 0.x 一律预发布且不设为 Latest（docs/versioning.md 2.2）。
+          prerelease = "true" if version.startswith("0.") else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"prerelease={prerelease}\n")
+          print(f"release tag={tag} version={version} prerelease={prerelease}")
+          PY
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 7
+
+  # 发布前在 Linux 上复跑纯逻辑单元测试，确保 tag 指向的提交通过测试。
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+
+      # 编译整个二进制 crate 会触发 rfd / GPUI 的 Linux 系统库探测，需预装开发包。
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libfreetype-dev libfontconfig1-dev libx11-dev
+
+      - name: Run pure-logic unit tests
+        run: cargo test --locked --bins
+
+  # Windows x64 正式构建、打包与校验值生成。
+  build-windows:
+    name: build-windows
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+
+      - name: Build release binary
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Package FrameTale-vX.Y.Z.zip and SHA-256
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = "FrameTale-v$env:VERSION"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/frametale.exe" "dist/frametale.exe"
+          Compress-Archive -Path "dist/frametale.exe" -DestinationPath "dist/${pkg}.zip" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/${pkg}.zip").Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("dist/${pkg}.sha256", "$hash  ${pkg}.zip`n")
+          Get-ChildItem dist
+
+      - name: Upload release package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-package
+          path: dist/*
+          retention-days: 7
+
+  # 对外发布：写操作集中在此作业，并通过 release Environment 支持人工审批。
+  publish:
+    name: publish-release
+    needs: [verify, test, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-package
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: notes
+
+      - name: Ensure release does not already exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG 已存在；按规范已发布 tag 不复用、不覆盖"
+            exit 1
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          asset_zip="dist/FrameTale-v${VERSION}.zip"
+          asset_sha="dist/FrameTale-v${VERSION}.sha256"
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release create "$TAG" "$asset_zip" "$asset_sha" \
+              --title "FrameTale v${VERSION}" \
+              --notes-file notes/release-notes.md \
+              --prerelease --latest=false --verify-tag
+          else
+            gh release create "$TAG" "$asset_zip" "$asset_sha" \
+              --title "FrameTale v${VERSION}" \
+              --notes-file notes/release-notes.md \
+              --latest --verify-tag
+          fi

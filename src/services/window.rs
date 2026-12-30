@@ -6,13 +6,20 @@ use gpui::Window;
 ///
 /// GPUI 的 `zoom_window()` 在 Windows 上只会最大化；还原需要调用 Win32 `ShowWindow(SW_RESTORE)`。
 pub fn toggle_maximize(window: &mut Window) {
-    if !window.is_maximized() {
-        window.zoom_window();
-        return;
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !window.is_maximized() {
+            window.zoom_window();
+        }
     }
 
     #[cfg(target_os = "windows")]
     {
+        if !window.is_maximized() {
+            window.zoom_window();
+            return;
+        }
+
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
