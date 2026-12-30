@@ -432,7 +432,7 @@ impl FrameTaleApp {
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.toggle_track_flag(id, TrackFlag::Hidden, cx);
                 }),
-            )
+            ))
     }
 
     // ------------------------------------------------------------------
