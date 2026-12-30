@@ -128,11 +128,11 @@ impl FrameTaleApp {
                         .flex_col()
                         .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                             // 点击顶部导航区域时交给导航按钮自行切换菜单，不在此处关闭
-                            if event.position.y.as_f32() >= layout::NAV_H {
-                                if this.state.ui.open_menu.is_some() {
-                                    this.state.ui.open_menu = None;
-                                    cx.notify();
-                                }
+                            if event.position.y.as_f32() >= layout::NAV_H
+                                && this.state.ui.open_menu.is_some()
+                            {
+                                this.state.ui.open_menu = None;
+                                cx.notify();
                             }
                         }))
                         .children(entries.iter().enumerate().map(|(index, entry)| {

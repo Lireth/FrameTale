@@ -338,7 +338,7 @@ impl FrameTaleApp {
         let lane_h = track.lane_height(primary);
         let is_audio = track.kind == TrackKind::Audio;
 
-        let base = div()
+        div()
             .id(("track-head", index))
             .relative()
             .flex_none()
@@ -432,9 +432,7 @@ impl FrameTaleApp {
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.toggle_track_flag(id, TrackFlag::Hidden, cx);
                 }),
-            ));
-
-        base
+            )
     }
 
     // ------------------------------------------------------------------

@@ -112,13 +112,10 @@ mod tests {
     #[test]
     fn record_clears_redo_and_respects_limit() {
         let mut history: History<i32> = History::new(2);
-        let mut current = 0;
         history.record(0);
-        current = 1;
         history.record(1);
-        current = 2;
         history.record(2);
-        current = 3;
+        let mut current = 3;
         assert_eq!(history.undo_len(), 2);
 
         history.undo(&mut current);
