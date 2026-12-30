@@ -52,6 +52,13 @@ jobs:
         with:
           shared-key: linux
 
+      # rfd 在 Linux 启用系统 Wayland 后端，GPUI 的字体与 X11 依赖也通过 pkg-config 探测系统库。
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libfreetype-dev libfontconfig1-dev libx11-dev
+
       - name: Run clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -69,6 +76,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux
+
+      # 与 clippy 作业相同：编译整个二进制 crate 会触发 rfd / GPUI 的 Linux 系统库探测。
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libfreetype-dev libfontconfig1-dev libx11-dev
 
       - name: Run pure-logic unit tests
         run: cargo test --locked --bins

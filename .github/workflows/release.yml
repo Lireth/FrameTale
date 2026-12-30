@@ -121,6 +121,13 @@ jobs:
         with:
           shared-key: linux
 
+      # 编译整个二进制 crate 会触发 rfd / GPUI 的 Linux 系统库探测，需预装开发包。
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libfreetype-dev libfontconfig1-dev libx11-dev
+
       - name: Run pure-logic unit tests
         run: cargo test --locked --bins
 
