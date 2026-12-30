@@ -43,8 +43,9 @@
 - 缓存使用 `Swatinem/rust-cache@v2`，Linux 与 Windows 以 `shared-key` 隔离；`test` 与 `clippy` 共享 `linux` 缓存。
 - `clippy` 与 `test` 在编译前安装 Linux 系统开发库：`libwayland-dev libxkbcommon-dev libfreetype-dev libfontconfig1-dev libx11-dev`（提供 `wayland-client.pc`、`freetype2.pc`、`fontconfig.pc`、`x11.pc` 等）。这些依赖来自 `rfd` 的 Linux Wayland 后端与 GPUI 的字体/X11 栈，缺失时 `wayland-sys` 等 `build.rs` 的 `pkg-config` 探测会直接失败；`release.yml` 的 Linux `test` 作业同样需要安装。
 - `test` 指定 `--bins`，明确测试对象为二进制 crate 的单元测试；现有测试全部位于纯逻辑模块的 `#[cfg(test)]` 中，无需显示器或 FFmpeg，但**仍需编译全部 crate 依赖**（GPUI、rfd 等），故必须安装上述系统库。
+- `Cargo.toml` 中的 `windows` 依赖必须放在 `[target.'cfg(windows)'.dependencies]` 下。若声明为全局依赖，Linux 上会编译 `windows` → `windows-future` 并因 `windows_core::imp::IMarshal` / `marshaler` / `windows_threading::submit` 在非 Windows 平台缺失而报 E0425（PR #2 第二次运行暴露）。`raw-window-handle`、`rfd` 等跨平台 crate 保留在 `[dependencies]`。
 - `clippy` 使用 `--all-targets -D warnings`，warning 即失败；Linux 上不编译的 Windows 专属分支（`services/window.rs` 中 `#[cfg(target_os = "windows")]`）由 `windows-build` 的构建与测试覆盖。
-- 首次实测（PR #2）：`windows-build` 在 `windows-latest` 上 release 构建约 4 分钟、Windows 单元测试 38 个全部通过（测试步骤因需按 dev/test profile 重新编译依赖，耗时约 9 分钟），并成功上传 `frametale.exe`；Linux 端的 `clippy`/`test` 曾因缺少 `libwayland-dev` 失败，补齐系统依赖后修复。
+- 首次实测（PR #2）：`windows-build` 在 `windows-latest` 上 release 构建约 4 分钟、Windows 单元测试 38 个全部通过（测试步骤因需按 dev/test profile 重新编译依赖，耗时约 9 分钟），并成功上传 `frametale.exe`；Linux 端的 `clippy`/`test` 依次暴露两类问题并已修复：缺少 `libwayland-dev` 等系统库，以及 `windows` 依赖未按 target 隔离导致 `windows-future` 在 Linux 编译失败。
 - `windows-build` 当前 `continue-on-error: true`（advisory）：
   - 不阻断 PR，便于先观察 GPUI / Windows SDK 在 GitHub Runner 上的构建稳定性与耗时；
   - 上传的 `frametale.exe` 仅作 CI 调试产物，命名不套用 `FrameTale-vX.Y.Z`，保留 7 天后自动清理；
@@ -52,7 +53,7 @@
 
 ### 2.3 为什么没有在 CI 中拆出“纯逻辑库”
 
-当前 `timeline`、`media` 通过 `ui::theme::layout` 与 `ui::icons::Icon` 引用了 GPUI 类型，纯逻辑模块尚无法脱离 `gpui` 依赖单独编译；二进制 crate 的测试也会编译全部依赖（含 GPUI、wgpu、rfd）。GPUI 0.3.0 提供 Linux 后端（`gpui_platform_linux`），因此 Linux Runner 可以 `cargo test` 跑完现有全部纯逻辑测试，但前提是预装 Linux 系统开发库（见 2.2 实现要点），否则会在 `wayland-sys`、`freetype-sys` 等构建脚本处因 `pkg-config` 找不到库而失败（PR #2 首次运行即暴露该问题）。
+当前 `timeline`、`media` 通过 `ui::theme::layout` 与 `ui::icons::Icon` 引用了 GPUI 类型，纯逻辑模块尚无法脱离 `gpui` 依赖单独编译；二进制 crate 的测试也会编译全部依赖（含 GPUI、wgpu、rfd）。GPUI 0.3.0 提供 Linux 后端（`gpui_platform_linux`），因此 Linux Runner 可以 `cargo test` 跑完现有全部纯逻辑测试，但前提是：预装 Linux 系统开发库（见 2.2 实现要点），以及把 Windows 专属的 `windows` crate 隔离在 `[target.'cfg(windows)'.dependencies]`。缺少前者会在 `wayland-sys` 等构建脚本处因 `pkg-config` 找不到库而失败；缺少后者会在 `windows-future` 编译时报 `IMarshal` 等符号缺失（PR #2 两次运行分别暴露）。
 
 后续如需加快流水线并去掉 Linux 系统库依赖，建议单独提交重构：把主题尺寸常量与图标枚举中的纯数据部分下沉到无 GPUI 依赖的 `core`/`theme-tokens` 模块，或将纯逻辑提取为独立 library crate，届时 `test`/`clippy` 可避免编译 GPUI/rfd 依赖，也无需安装上述系统库。
 
