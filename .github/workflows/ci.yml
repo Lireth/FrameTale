@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# 同一 PR 的新推送会取消旧运行；main 上的运行保留以便追溯。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # 格式检查：纯静态、无需编译，作为最快的门禁。
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  # Clippy：在 Linux 上执行，覆盖可跨平台编译的全部目标（含测试）。
+  # 目标平台专属代码（#[cfg(target_os = "windows")]）由 windows-build 作业编译验证。
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  # 单元测试：仓库现有 38 个测试均位于 #[cfg(test)] 的纯逻辑模块，
+  # 不依赖 GPUI 窗口或 Windows API，可在 ubuntu-latest 上运行。
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+
+      - name: Run pure-logic unit tests
+        run: cargo test --locked --bins
+
+  # Windows 构建预留作业：
+  # 目标平台为 Windows 10/11 x64（MSVC + DirectX 11），在 windows-latest 上验证
+  # 真实目标的三元组构建与单元测试。当前标记为 advisory（continue-on-error），
+  # 不阻断 PR 合并；稳定后移除该行并在分支保护中设为必需检查（见 docs/ci-cd.md）。
+  windows-build:
+    name: windows-build (advisory)
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+
+      - name: Build release binary
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Run unit tests on Windows
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+
+      - name: Upload CI build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frametale-windows-x64-${{ github.sha }}
+          path: target/x86_64-pc-windows-msvc/release/frametale.exe
+          retention-days: 7
