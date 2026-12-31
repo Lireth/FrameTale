@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -10,7 +11,9 @@ use gpui::*;
 
 use crate::core::commands::{self, CommandId};
 use crate::core::state::{AppState, Dialog, ProjectSettingsDraft, Toast, ToastKind};
+use crate::engine::frame_cache::{FrameData, FrameKey};
 use crate::engine::playback;
+use crate::engine::runtime::PreviewRuntime;
 use crate::media::library::{MediaAsset, MediaCategory};
 use crate::project::io;
 use crate::project::model::Project;
@@ -99,6 +102,11 @@ pub struct FrameTaleApp {
     pub(crate) zoom_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// 横向滚动条边界。
     pub(crate) hscroll_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// 预览运行时（解码、帧缓存、音频），由界面层持有，不进入 AppState。
+    pub(crate) preview_runtime: PreviewRuntime,
+    /// 当前预览画面（解码帧转换得到的 GPUI 图像）。
+    pub(crate) preview_image: Option<Arc<RenderImage>>,
+    pub(crate) preview_image_key: Option<FrameKey>,
     pub(crate) version: &'static str,
 }
 
@@ -108,7 +116,7 @@ impl FrameTaleApp {
         tokio: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self {
+        let app = Self {
             state: AppState::new(),
             services,
             tokio,
@@ -118,8 +126,96 @@ impl FrameTaleApp {
             timeline_bounds: Rc::new(RefCell::new(None)),
             zoom_slider_bounds: Rc::new(RefCell::new(None)),
             hscroll_bounds: Rc::new(RefCell::new(None)),
+            preview_runtime: PreviewRuntime::new(),
+            preview_image: None,
+            preview_image_key: None,
             version: env!("CARGO_PKG_VERSION"),
+        };
+        // 预览轮询：后台解码线程把新帧写入缓存后，这里将最新帧转换为 RenderImage 并触发重绘。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.sync_preview_frame() {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+        app
+    }
+
+    /// 同步当前播放头对应的预览帧与音频源，并在画面变化时刷新 `preview_image`。
+    pub(crate) fn sync_preview_frame(&mut self) -> bool {
+        if !self.state.ui.show_timeline {
+            return false;
         }
+        {
+            let Self {
+                preview_runtime,
+                state,
+                services,
+                ..
+            } = self;
+            preview_runtime.sync(
+                &state.project,
+                state.timeline.playhead_secs,
+                state.playback.playing,
+                services.ffmpeg_binary(),
+            );
+        }
+        self.update_preview_image()
+    }
+
+    /// 将运行时当前显示的帧转换为 GPUI 图像；返回画面是否变化。
+    pub(crate) fn update_preview_image(&mut self) -> bool {
+        if self.preview_runtime.visual_absent() {
+            if self.preview_image.is_some() {
+                self.preview_image = None;
+                self.preview_image_key = None;
+                return true;
+            }
+            return false;
+        }
+        let Some(key) = self.preview_runtime.displayed_key() else {
+            return false;
+        };
+        let Some(frame) = self.preview_runtime.displayed_frame() else {
+            return false;
+        };
+        if self.preview_image_key == Some(key)
+            && let Some(existing) = &self.preview_image
+        {
+            let size = existing.size(0);
+            if size.width.0 as u32 == frame.width && size.height.0 as u32 == frame.height {
+                return false;
+            }
+        }
+        self.preview_image = Some(frame_to_render_image(&frame));
+        self.preview_image_key = Some(key);
+        true
+    }
+
+    /// 切换预览静音（MVP 仅支持静音开关，不做音量调节）。
+    pub(crate) fn toggle_preview_mute(&mut self, cx: &mut Context<Self>) {
+        let muted = !self.preview_runtime.is_muted();
+        self.preview_runtime.set_muted(muted);
+        cx.notify();
+    }
+
+    /// 切换项目时释放预览解码与缓存资源。
+    fn reset_preview_resources(&mut self) {
+        self.preview_runtime.release_all();
+        self.preview_image = None;
+        self.preview_image_key = None;
     }
 
     // ------------------------------------------------------------------
@@ -279,6 +375,8 @@ impl FrameTaleApp {
                 self.state.ui.show_timeline = !self.state.ui.show_timeline;
                 if !self.state.ui.show_timeline {
                     self.pause_playback(cx);
+                    // 释放解码与音频资源；界面保留最后一帧继续显示。
+                    self.preview_runtime.release_decoders();
                 }
             }
             CommandId::ResetLayout => self.reset_layout(cx),
@@ -315,6 +413,7 @@ impl FrameTaleApp {
             return;
         }
         self.state.replace_project(Project::new(), None);
+        self.reset_preview_resources();
         self.state.ui.search_query.clear();
         self.state.ui.category = MediaCategory::All;
         self.push_and_dismiss_toast(
@@ -345,6 +444,7 @@ impl FrameTaleApp {
                     Ok(Ok(project)) => {
                         let name = project.name.clone();
                         this.state.replace_project(project, Some(path.clone()));
+                        this.reset_preview_resources();
                         this.state.ui.search_query.clear();
                         this.state.ui.category = MediaCategory::All;
                         this.push_and_dismiss_toast(
@@ -700,6 +800,8 @@ impl FrameTaleApp {
         self.state.playback.playing = true;
         self.state.playback.session = self.state.playback.session.wrapping_add(1);
         let session = self.state.playback.session;
+        // 立即同步当前帧并启动音频（若播放头处有音频源）。
+        self.sync_preview_frame();
 
         cx.spawn(async move |this, cx| {
             let mut last = Instant::now();
@@ -717,11 +819,28 @@ impl FrameTaleApp {
                             return false;
                         }
                         let duration = this.state.duration_secs();
-                        let (next, still_playing) =
-                            playback::advance(this.state.timeline.playhead_secs, delta, duration);
+                        if duration <= 0.0 {
+                            this.state.playback.playing = false;
+                            this.preview_runtime.stop_audio();
+                            return false;
+                        }
+                        // 同步画面与音频源：播放中跨入/跨出音频片段时切换音频输出。
+                        this.sync_preview_frame();
+                        let current = this.state.timeline.playhead_secs;
+                        // 有音频时以音频时钟为主，否则回退到墙钟。
+                        let (next, still_playing) = match this.preview_runtime.audio_clock() {
+                            Some(clock) => {
+                                let next = playback::clamp_time(clock, duration);
+                                (next, next < duration - 1e-6)
+                            }
+                            None => playback::advance(current, delta, duration),
+                        };
                         this.state.timeline.playhead_secs = next;
                         if !still_playing {
                             this.state.playback.playing = false;
+                            this.preview_runtime.stop_audio();
+                            // 停在最后一帧。
+                            this.sync_preview_frame();
                         }
                         cx.notify();
                         still_playing
@@ -741,6 +860,7 @@ impl FrameTaleApp {
         if self.state.playback.playing {
             self.state.playback.playing = false;
             self.state.playback.session = self.state.playback.session.wrapping_add(1);
+            self.preview_runtime.stop_audio();
             cx.notify();
         }
     }
@@ -920,6 +1040,18 @@ impl FrameTaleApp {
                     .child(Icon::Close.render(12.0, Theme::text_secondary())),
             )
     }
+}
+
+/// 将解码得到的 BGRA 帧转换为 GPUI 可渲染图像（GPUI 的 `RenderImage` 内部即为 BGRA 布局）。
+fn frame_to_render_image(frame: &FrameData) -> Arc<RenderImage> {
+    let expected = FrameData::frame_bytes(frame.width, frame.height);
+    let buffer = if frame.bgra.len() == expected {
+        image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.clone())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+    Arc::new(RenderImage::new([image::Frame::new(buffer)]))
 }
 
 impl Focusable for FrameTaleApp {
