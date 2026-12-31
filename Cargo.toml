@@ -24,6 +24,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 anyhow = "1"
 rfd = "0.18"
 raw-window-handle = "0.6"
+
+# Win32 API 仅在 Windows 上使用；放在 target 专属依赖中，避免 Linux CI 编译 windows-future 失败。
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev]
