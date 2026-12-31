@@ -87,62 +87,85 @@ impl FrameTaleApp {
                             .text_color(Theme::text_disabled())
                             .child(canvas_info),
                     )
-                    .child(
-                        // 16:9（或项目比例）预览画框
-                        div()
-                            .flex_none()
-                            .w(px(frame_w))
-                            .h(px(frame_h))
-                            .rounded(px(2.0))
-                            .border_1()
-                            .border_color(rgb(0x2A2E36))
-                            .overflow_hidden()
-                            .shadow_lg()
-                            .bg(linear_gradient(
-                                135.0,
-                                linear_color_stop(rgb(0x20242B), 0.0),
-                                linear_color_stop(rgb(0x2E343E), 1.0),
-                            ))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(8.0))
-                            .child(Icon::Film.render(26.0, rgb(0x6B7280)))
-                            .child(
-                                div()
-                                    .font_family(Theme::FONT_MONO)
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(0x6B7280))
-                                    .child("VIDEO FRAME"),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(4.0))
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(Theme::border().opacity(0.7))
-                                    .bg(Theme::bg_primary().opacity(0.55))
-                                    .text_size(px(10.0))
-                                    .text_color(Theme::text_secondary())
-                                    .child("预览解码尚未接入 · 画布仅显示播放时钟位置"),
-                            )
-                            .when(active_clip.is_some(), |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(Theme::text_secondary())
-                                        .child(format!(
-                                            "当前片段 · {}",
-                                            active_clip.clone().unwrap_or_default()
-                                        )),
-                                )
-                            }),
-                    ),
+                    .child(self.render_preview_frame(frame_w, frame_h, active_clip)),
             )
             .child(self.render_transport(fps, duration, playhead, playing, cx))
+    }
+
+    /// 预览画框：有解码帧时用 `img` + `ObjectFit::Contain` 呈现，否则显示占位与降级提示。
+    fn render_preview_frame(
+        &self,
+        frame_w: f32,
+        frame_h: f32,
+        active_clip: Option<String>,
+    ) -> impl IntoElement + use<> {
+        let base = div()
+            .flex_none()
+            .w(px(frame_w))
+            .h(px(frame_h))
+            .rounded(px(2.0))
+            .border_1()
+            .border_color(rgb(0x2A2E36))
+            .overflow_hidden()
+            .shadow_lg()
+            .relative();
+        if let Some(image) = &self.preview_image {
+            return base.bg(rgb(0x000000)).child(
+                img(image.clone())
+                    .object_fit(ObjectFit::Contain)
+                    .size_full(),
+            );
+        }
+
+        let hint = if !self.services.ffmpeg.available {
+            "未检测到 FFmpeg，无法解码预览".to_string()
+        } else if let Some(error) = &self.preview_error {
+            format!("预览解码失败：{error}")
+        } else if active_clip.is_some() {
+            "正在解码预览…".to_string()
+        } else {
+            "当前时间点没有可见画面".to_string()
+        };
+
+        base.bg(linear_gradient(
+            135.0,
+            linear_color_stop(rgb(0x20242B), 0.0),
+            linear_color_stop(rgb(0x2E343E), 1.0),
+        ))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .child(Icon::Film.render(26.0, rgb(0x6B7280)))
+        .child(
+            div()
+                .font_family(Theme::FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(rgb(0x6B7280))
+                .child("VIDEO FRAME"),
+        )
+        .child(
+            div()
+                .mt(px(4.0))
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(Theme::border().opacity(0.7))
+                .bg(Theme::bg_primary().opacity(0.55))
+                .text_size(px(10.0))
+                .text_color(Theme::text_secondary())
+                .child(hint),
+        )
+        .when(active_clip.is_some(), |d| {
+            d.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(Theme::text_secondary())
+                    .child(format!("当前片段 · {}", active_clip.unwrap_or_default())),
+            )
+        })
     }
 
     fn render_transport(
@@ -264,10 +287,14 @@ impl FrameTaleApp {
                             .rounded(px(6.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(Theme::bg_panel_2()))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.notify_unimplemented("预览音量控制", window, cx);
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.toggle_preview_mute(cx);
                             }))
-                            .child(Icon::Volume.render(16.0, Theme::text_disabled())),
+                            .child(if self.preview_runtime.is_muted() {
+                                Icon::Mute.render(16.0, Theme::warning())
+                            } else {
+                                Icon::Volume.render(16.0, Theme::text_secondary())
+                            }),
                     )
                     .child(self.planned_chip("tp-aspect", aspect, cx))
                     .child(self.planned_chip("tp-fit", "适应窗口".to_string(), cx)),
@@ -307,19 +334,11 @@ impl FrameTaleApp {
 
     /// 播放头所在位置最上层可见的视频/图片片段名。
     pub(crate) fn active_visual_clip_name(&self, time: f64) -> Option<String> {
-        for track in &self.state.project.tracks {
-            if track.kind != crate::timeline::model::TrackKind::Video || track.hidden {
-                continue;
-            }
-            if let Some(clip) = track
-                .clips
-                .iter()
-                .find(|c| time >= c.start_secs && time < c.end_secs())
-            {
-                return Some(clip.name.clone());
-            }
-        }
-        None
+        let selection = crate::engine::resolve::resolve_visual(&self.state.project, time)?;
+        self.state
+            .project
+            .find_clip(selection.clip_id)
+            .map(|(_, clip)| clip.name.clone())
     }
 }
 
@@ -345,9 +364,15 @@ impl FrameTaleApp {
             return;
         }
         self.pause_playback(cx);
-        let fps = self.state.project.settings.fps;
+        // 当前可见视频片段按素材源帧率步进，避免项目帧率与素材帧率不一致时画面不动。
+        let fps = crate::engine::resolve::step_frame_fps(
+            &self.state.project,
+            self.state.timeline.playhead_secs,
+        );
         self.state.timeline.playhead_secs =
             playback::step_frames(self.state.timeline.playhead_secs, frames, fps, duration);
+        // 立即请求解码新位置的帧；轮询会在帧就绪后刷新画面。
+        self.sync_preview_frame();
         cx.notify();
     }
 }

@@ -31,7 +31,15 @@ impl FrameTaleApp {
         } else if state.ui.saving {
             "项目保存中".to_string()
         } else {
-            "缓存空闲 · 预览缓存未接入".to_string()
+            let frames = self.preview_runtime.cached_frames();
+            if frames == 0 {
+                "预览缓存空闲".to_string()
+            } else {
+                format!(
+                    "预览缓存 {frames} 帧 · {:.1} MB",
+                    self.preview_runtime.cached_bytes() as f64 / (1024.0 * 1024.0)
+                )
+            }
         };
 
         let runtime_info = format!(

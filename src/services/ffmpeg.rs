@@ -52,6 +52,10 @@ impl ServiceStatus {
     pub fn ffprobe_binary(&self) -> &str {
         &self.ffprobe.binary
     }
+
+    pub fn ffmpeg_binary(&self) -> &str {
+        &self.ffmpeg.binary
+    }
 }
 
 fn detect_tool(binary: &str) -> ToolInfo {
