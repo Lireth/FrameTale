@@ -55,17 +55,20 @@ struct AudioShared {
     played_frames: AtomicU64,
     eof: AtomicBool,
     finished: AtomicBool,
+    stream_error: AtomicBool,
     muted: AtomicBool,
     stop: AtomicBool,
     sample_rate: u32,
     timeline_origin: f64,
     max_buffer_samples: usize,
+    started_at: Instant,
+    last_progress_ms: AtomicU64,
 }
 
 impl AudioShared {
-    /// 当前音频时钟对应的**时间线时间**；音频结束或未就绪时返回 `None`。
+    /// 当前音频时钟对应的**时间线时间**；音频结束、输出流出错或未就绪时返回 `None`。
     fn timeline_time(&self) -> Option<f64> {
-        if self.finished.load(Ordering::Acquire) {
+        if self.finished.load(Ordering::Acquire) || self.stream_error.load(Ordering::Acquire) {
             return None;
         }
         let played = self.played_frames.load(Ordering::Acquire);
@@ -127,6 +130,10 @@ where
     }
     if played > 0 {
         shared.played_frames.fetch_add(played, Ordering::AcqRel);
+        shared.last_progress_ms.store(
+            shared.started_at.elapsed().as_millis() as u64,
+            Ordering::Release,
+        );
     }
 }
 
@@ -139,11 +146,15 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
+    let error_shared = shared.clone();
     let stream = device
         .build_output_stream(
-            config.clone(),
+            *config,
             move |data: &mut [T], _| fill_output(data, channels, &shared),
-            |err| tracing::warn!("音频输出流错误：{err}"),
+            move |err| {
+                error_shared.stream_error.store(true, Ordering::Release);
+                tracing::warn!("音频输出流错误：{err}");
+            },
             None,
         )
         .map_err(|err| format!("无法创建音频输出流：{err}"))?;
@@ -156,7 +167,6 @@ pub struct AudioEngine {
     child: Child,
     reader: Option<JoinHandle<()>>,
     shared: Arc<AudioShared>,
-    started_at: Instant,
 }
 
 impl AudioEngine {
@@ -184,11 +194,14 @@ impl AudioEngine {
             played_frames: AtomicU64::new(0),
             eof: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            stream_error: AtomicBool::new(false),
             muted: AtomicBool::new(muted),
             stop: AtomicBool::new(false),
             sample_rate,
             timeline_origin,
             max_buffer_samples: sample_rate as usize * 2 * BUFFER_SECONDS,
+            started_at: Instant::now(),
+            last_progress_ms: AtomicU64::new(0),
         });
 
         let stream = match sample_format {
@@ -209,10 +222,11 @@ impl AudioEngine {
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("无法启动 FFmpeg 音频解码（{ffmpeg_bin}）：{err}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "无法获取 FFmpeg 音频 stdout".to_string())?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("无法获取 FFmpeg 音频 stdout".to_string());
+        };
 
         let reader_shared = shared.clone();
         let reader = thread::Builder::new()
@@ -220,16 +234,21 @@ impl AudioEngine {
             .spawn(move || audio_reader_loop(stdout, reader_shared))
             .ok();
 
-        stream
-            .play()
-            .map_err(|err| format!("无法启动音频输出流：{err}"))?;
+        if let Err(err) = stream.play() {
+            shared.stop.store(true, Ordering::Release);
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = reader {
+                let _ = handle.join();
+            }
+            return Err(format!("无法启动音频输出流：{err}"));
+        }
 
         Ok(Self {
             stream: Some(stream),
             child,
             reader,
             shared,
-            started_at: Instant::now(),
         })
     }
 
@@ -242,11 +261,24 @@ impl AudioEngine {
         self.shared.finished.load(Ordering::Acquire)
     }
 
-    /// 启动后长时间没有拿到任何 PCM 数据（例如解码失败或管道异常）。
+    /// 音频输出流是否报告过错误（回调异常时时钟应失效并回退墙钟）。
+    pub fn is_failed(&self) -> bool {
+        self.shared.stream_error.load(Ordering::Acquire)
+    }
+
+    /// 音频时钟长时间没有推进（启动后无数据，或播放中途输出流停滞）。
     pub fn is_stalled(&self) -> bool {
-        self.shared.played_frames.load(Ordering::Acquire) == 0
-            && !self.shared.eof.load(Ordering::Acquire)
-            && self.started_at.elapsed() > Duration::from_secs(1)
+        if self.shared.stream_error.load(Ordering::Acquire) {
+            return true;
+        }
+        let played = self.shared.played_frames.load(Ordering::Acquire);
+        let elapsed_ms = self.shared.started_at.elapsed().as_millis() as u64;
+        if played == 0 {
+            elapsed_ms > 1000 && !self.shared.eof.load(Ordering::Acquire)
+        } else {
+            let last_progress = self.shared.last_progress_ms.load(Ordering::Acquire);
+            elapsed_ms.saturating_sub(last_progress) > 1000
+        }
     }
 
     pub fn set_muted(&self, muted: bool) {

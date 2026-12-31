@@ -113,11 +113,35 @@ pub fn read_frame(
 }
 
 struct ActiveStream {
+    start_frame: u64,
     next_frame: u64,
     child: Child,
     reader: BufReader<ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
     eof: bool,
+}
+
+/// 判断当前解码流是否必须重启（重新 seek）。
+///
+/// - 流已结束或目标帧早于本次流的起始帧：必须重启；
+/// - 目标帧在流已解码区间 `[start_frame, next_frame)` 内：仅当缓存缺失（被淘汰）时重启，
+///   否则继续顺序前瞻，避免正常播放时逐帧重启 FFmpeg；
+/// - 目标帧超前 `MAX_FORWARD_SKIP_FRAMES` 以上：重启以跳过中间帧。
+pub(crate) fn should_restart_stream(
+    target: u64,
+    start_frame: u64,
+    next_frame: u64,
+    eof: bool,
+    target_cached: bool,
+) -> bool {
+    if eof || target < start_frame {
+        return true;
+    }
+    if target >= next_frame {
+        target > next_frame.saturating_add(MAX_FORWARD_SKIP_FRAMES)
+    } else {
+        !target_cached
+    }
 }
 
 impl ActiveStream {
@@ -170,12 +194,14 @@ fn spawn_stream(
         .stderr(Stdio::piped());
     configure_no_window(&mut cmd);
     let mut child = cmd.spawn()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("无法获取 FFmpeg stdout"))?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("无法获取 FFmpeg stdout"));
+    };
     let stderr = child.stderr.take();
     Ok(ActiveStream {
+        start_frame,
         next_frame: start_frame,
         child,
         reader: BufReader::new(stdout),
@@ -199,10 +225,11 @@ fn decode_image_frame(
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("无法启动 FFmpeg（{ffmpeg_bin}）：{err}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法获取 FFmpeg stdout".to_string())?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("无法获取 FFmpeg stdout".to_string());
+    };
     let mut reader = BufReader::new(stdout);
     let frame = read_frame(&mut reader, width, height);
     drop(reader);
@@ -398,9 +425,24 @@ fn worker_loop(config: WorkerConfig, shared: Arc<WorkerShared>) {
             let need_restart = match &stream {
                 None => true,
                 Some(active) => {
-                    active.eof
-                        || target < active.next_frame
-                        || target > active.next_frame.saturating_add(MAX_FORWARD_SKIP_FRAMES)
+                    let target_cached = (active.start_frame..active.next_frame).contains(&target)
+                        && shared
+                            .cache
+                            .lock()
+                            .map(|cache| {
+                                cache.contains(&FrameKey {
+                                    asset_id: shared.asset_id,
+                                    frame_index: target,
+                                })
+                            })
+                            .unwrap_or(false);
+                    should_restart_stream(
+                        target,
+                        active.start_frame,
+                        active.next_frame,
+                        active.eof,
+                        target_cached,
+                    )
                 }
             };
             if need_restart {
@@ -516,6 +558,25 @@ mod tests {
         assert!(text.windows(2).any(|w| w[0] == "-frames:v" && w[1] == "1"));
         assert!(!text.contains(&"-ss".to_string()));
         assert!(text.contains(&"bgra".to_string()));
+    }
+
+    #[test]
+    fn stream_restart_policy_keeps_sequential_playback_alive() {
+        // 前瞻把 next_frame 推进到 9 后，顺序播放到第 1 帧不应重启。
+        assert!(!should_restart_stream(1, 0, 9, false, true));
+        // 目标仍在已解码区间且缓存命中：不重启。
+        assert!(!should_restart_stream(5, 0, 9, false, true));
+        // 目标在已解码区间但缓存缺失（被淘汰）：需要重启补帧。
+        assert!(should_restart_stream(5, 0, 9, false, false));
+        // 回退到本次流起始帧之前：重启。
+        assert!(should_restart_stream(3, 5, 12, false, false));
+        // 流结束：重启。
+        assert!(should_restart_stream(5, 0, 9, true, true));
+        // 向前跳跃不超过阈值：继续顺序解码；超过阈值：重启。
+        assert!(!should_restart_stream(100, 0, 9, false, false));
+        assert!(should_restart_stream(200, 0, 9, false, false));
+        // 目标正好是下一待解码帧：继续顺序解码。
+        assert!(!should_restart_stream(9, 0, 9, false, false));
     }
 
     #[test]

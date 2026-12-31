@@ -107,6 +107,8 @@ pub struct FrameTaleApp {
     /// 当前预览画面（解码帧转换得到的 GPUI 图像）。
     pub(crate) preview_image: Option<Arc<RenderImage>>,
     pub(crate) preview_image_key: Option<FrameKey>,
+    /// 当前预览解码错误（用于界面降级提示与状态变化检测）。
+    pub(crate) preview_error: Option<String>,
     pub(crate) version: &'static str,
 }
 
@@ -129,6 +131,7 @@ impl FrameTaleApp {
             preview_runtime: PreviewRuntime::new(),
             preview_image: None,
             preview_image_key: None,
+            preview_error: None,
             version: env!("CARGO_PKG_VERSION"),
         };
         // 预览轮询：后台解码线程把新帧写入缓存后，这里将最新帧转换为 RenderImage 并触发重绘。
@@ -177,26 +180,32 @@ impl FrameTaleApp {
 
     /// 将运行时当前显示的帧转换为 GPUI 图像；返回画面是否变化。
     pub(crate) fn update_preview_image(&mut self) -> bool {
-        if self.preview_runtime.visual_absent() {
+        let mut changed = false;
+        let error = self.preview_runtime.last_error();
+        if self.preview_error != error {
+            self.preview_error = error;
+            changed = true;
+        }
+        if self.preview_runtime.frame_should_clear() {
             if self.preview_image.is_some() {
                 self.preview_image = None;
                 self.preview_image_key = None;
                 return true;
             }
-            return false;
+            return changed;
         }
         let Some(key) = self.preview_runtime.displayed_key() else {
-            return false;
+            return changed;
         };
         let Some(frame) = self.preview_runtime.displayed_frame() else {
-            return false;
+            return changed;
         };
         if self.preview_image_key == Some(key)
             && let Some(existing) = &self.preview_image
         {
             let size = existing.size(0);
             if size.width.0 as u32 == frame.width && size.height.0 as u32 == frame.height {
-                return false;
+                return changed;
             }
         }
         self.preview_image = Some(frame_to_render_image(&frame));
@@ -216,6 +225,7 @@ impl FrameTaleApp {
         self.preview_runtime.release_all();
         self.preview_image = None;
         self.preview_image_key = None;
+        self.preview_error = None;
     }
 
     // ------------------------------------------------------------------
@@ -377,6 +387,7 @@ impl FrameTaleApp {
                     self.pause_playback(cx);
                     // 释放解码与音频资源；界面保留最后一帧继续显示。
                     self.preview_runtime.release_decoders();
+                    self.preview_error = None;
                 }
             }
             CommandId::ResetLayout => self.reset_layout(cx),

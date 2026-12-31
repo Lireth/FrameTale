@@ -121,6 +121,9 @@ impl PreviewRuntime {
             if let Ok(mut error) = self.last_error.lock() {
                 *error = None;
             }
+            // 切换素材时立即清掉旧素材画面，避免新素材解码中/失败时残留旧帧。
+            self.displayed = None;
+            changed = true;
             let worker = DecodeWorker::spawn(
                 WorkerConfig {
                     ffmpeg_bin: ffmpeg_bin.to_string(),
@@ -142,13 +145,7 @@ impl PreviewRuntime {
             self.desired_key = None;
         }
 
-        if self.desired_key != Some(key) {
-            if let Some(active) = &self.active_visual {
-                active.worker.request(frame_index);
-            }
-            self.desired_key = Some(key);
-        }
-
+        // 先查缓存：命中时直接显示，不向解码 worker 发起请求。
         let hit = self.cache.lock().ok().and_then(|mut cache| cache.get(&key));
         if let Some(data) = hit {
             let already_displayed = self
@@ -160,6 +157,16 @@ impl PreviewRuntime {
                 self.displayed = Some((key, data));
                 changed = true;
             }
+            self.desired_key = Some(key);
+            return changed;
+        }
+
+        // 缓存未命中：仅在目标帧变化时请求解码。
+        if self.desired_key != Some(key) {
+            if let Some(active) = &self.active_visual {
+                active.worker.request(frame_index);
+            }
+            self.desired_key = Some(key);
         }
         changed
     }
@@ -181,7 +188,10 @@ impl PreviewRuntime {
         let mut changed = false;
         if let Some(active) = &self.audio {
             let clip_id = active.clip_id;
-            if active.engine.is_stalled() || active.engine.is_finished() {
+            if active.engine.is_failed()
+                || active.engine.is_stalled()
+                || active.engine.is_finished()
+            {
                 self.audio = None;
                 self.audio_clip_attempted = Some(clip_id);
                 changed = true;
@@ -245,9 +255,15 @@ impl PreviewRuntime {
         self.displayed.as_ref().map(|(_, frame)| frame.clone())
     }
 
-    /// 当前时间点是否没有可见片段（界面应清空画面）。
-    pub fn visual_absent(&self) -> bool {
-        self.visual_absent
+    /// 界面是否应清掉旧画面：无可见片段、新素材尚未出帧/正在解码，或解码出错。
+    pub fn frame_should_clear(&self) -> bool {
+        if self.visual_absent {
+            return true;
+        }
+        if self.last_error.lock().map(|e| e.is_some()).unwrap_or(false) {
+            return true;
+        }
+        self.displayed.is_none() && self.desired_key.is_some()
     }
 
     pub fn last_error(&self) -> Option<String> {

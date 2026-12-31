@@ -119,7 +119,7 @@ impl FrameTaleApp {
 
         let hint = if !self.services.ffmpeg.available {
             "未检测到 FFmpeg，无法解码预览".to_string()
-        } else if let Some(error) = self.preview_runtime.last_error() {
+        } else if let Some(error) = &self.preview_error {
             format!("预览解码失败：{error}")
         } else if active_clip.is_some() {
             "正在解码预览…".to_string()
@@ -364,7 +364,11 @@ impl FrameTaleApp {
             return;
         }
         self.pause_playback(cx);
-        let fps = self.state.project.settings.fps;
+        // 当前可见视频片段按素材源帧率步进，避免项目帧率与素材帧率不一致时画面不动。
+        let fps = crate::engine::resolve::step_frame_fps(
+            &self.state.project,
+            self.state.timeline.playhead_secs,
+        );
         self.state.timeline.playhead_secs =
             playback::step_frames(self.state.timeline.playhead_secs, frames, fps, duration);
         // 立即请求解码新位置的帧；轮询会在帧就绪后刷新画面。

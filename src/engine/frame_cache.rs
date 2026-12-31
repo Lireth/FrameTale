@@ -63,7 +63,6 @@ impl FrameCache {
         Some(entry.data.clone())
     }
 
-    #[cfg(test)]
     pub fn contains(&self, key: &FrameKey) -> bool {
         self.entries.contains_key(key)
     }

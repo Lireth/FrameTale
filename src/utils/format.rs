@@ -51,7 +51,7 @@ pub fn format_bitrate(bits_per_sec: u64) -> String {
 
 /// 采样率：`48 kHz`。
 pub fn format_sample_rate(hz: u32) -> String {
-    if hz % 1000 == 0 {
+    if hz.is_multiple_of(1000) {
         format!("{} kHz", hz / 1000)
     } else {
         format!("{:.1} kHz", hz as f64 / 1000.0)

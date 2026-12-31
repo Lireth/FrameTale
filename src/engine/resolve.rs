@@ -129,6 +129,15 @@ pub fn resolve_visual(project: &Project, time_secs: f64) -> Option<VisualSelecti
     None
 }
 
+/// 逐帧步进使用的帧率：当前可见视频片段优先使用素材帧率（保证跨帧率时画面实际变化一帧），
+/// 图片、空隙或非视频时回退项目帧率。
+pub fn step_frame_fps(project: &Project, time_secs: f64) -> f64 {
+    match resolve_visual(project, time_secs) {
+        Some(selection) if selection.kind == MediaKind::Video => selection.source_fps,
+        _ => valid_fps(project.settings.fps),
+    }
+}
+
 /// 解析给定时间点应播放的音频片段。
 ///
 /// 优先级：未静音、未隐藏的音频轨道片段优先，其次为带音轨的视频片段；
@@ -286,6 +295,29 @@ mod tests {
         assert!(resolve_visual(&project, 7.0).is_none());
         project.media.clear();
         assert!(resolve_visual(&project, 5.0).is_none());
+    }
+
+    #[test]
+    fn step_frame_fps_prefers_visible_video_source_fps() {
+        let (mut project, _, image, _) = project_with_tracks();
+        let mut video24 = test_asset("v24.mp4", MediaKind::Video, Some(10.0), false);
+        video24.frame_rate = Some(24.0);
+        project.add_media(video24.clone());
+        push_clip(&mut project.tracks[1], &video24, 0.0, 5.0);
+        assert_eq!(step_frame_fps(&project, 1.0), 24.0);
+
+        // 按源帧率步进 1/24s，源帧号恰好 +1；按 30fps 项目帧率步进则可能不换帧
+        let t = 1.0;
+        let f0 = frame_index_at(t, 24.0);
+        assert_eq!(frame_index_at(t + 1.0 / 24.0, 24.0), f0 + 1);
+        assert_eq!(frame_index_at(t + 1.0 / 30.0, 24.0), f0);
+
+        // 图片覆盖在上层时回退项目帧率
+        push_clip(&mut project.tracks[0], &image, 0.5, 2.0);
+        assert_eq!(step_frame_fps(&project, 1.0), 30.0);
+
+        // 空隙回退项目帧率
+        assert_eq!(step_frame_fps(&project, 8.0), 30.0);
     }
 
     #[test]

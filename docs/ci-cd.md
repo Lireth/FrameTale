@@ -9,7 +9,7 @@
 
 ## 1. 设计原则
 
-1. **纯逻辑测试优先跨平台**：`core` / `project` / `timeline` / `media` / `engine` / `utils` 的 38 个单元测试不依赖窗口与 Windows API，在 `ubuntu-latest` 上执行，反馈快、成本低。
+1. **纯逻辑测试优先跨平台**：`core` / `project` / `timeline` / `media` / `engine` / `utils` 的 53 个单元测试不依赖窗口、音频设备与 Windows API，在 `ubuntu-latest` 上执行，反馈快、成本低。
 2. **目标平台构建留作业**：真实产物是 Windows x64（MSVC + DirectX 11），在 `windows-latest` 上以 `x86_64-pc-windows-msvc` 目标验证构建与测试；当前作为 advisory 作业预留，稳定后升级为必需门禁。
 3. **发布严格对齐仓库规范**：`release.yml` 自动校验 tag 格式、tag 与 `Cargo.toml`/`Cargo.lock` 一致性、`CHANGELOG.md` 四段结构、FFmpeg/FFprobe 说明；0.x 自动 `--prerelease --latest=false`。
 4. **最小权限与人工确认**：CI 仅 `contents: read`；只有 `publish` 作业拥有 `contents: write`，并挂在 `release` Environment 上，配合 Environment 保护规则实现发布前人工审批。
@@ -41,8 +41,8 @@
 
 - 工具链统一使用 `dtolnay/rust-toolchain@stable`（edition 2024 需 Rust 1.85+，stable 满足）；`fmt`、`clippy` 分别声明对应 component，避免多余安装。
 - 缓存使用 `Swatinem/rust-cache@v2`，Linux 与 Windows 以 `shared-key` 隔离；`test` 与 `clippy` 共享 `linux` 缓存。
-- `clippy` 与 `test` 在编译前安装 Linux 系统开发库：`libwayland-dev libxkbcommon-dev libfreetype-dev libfontconfig1-dev libx11-dev`（提供 `wayland-client.pc`、`freetype2.pc`、`fontconfig.pc`、`x11.pc` 等）。这些依赖来自 `rfd` 的 Linux Wayland 后端与 GPUI 的字体/X11 栈，缺失时 `wayland-sys` 等 `build.rs` 的 `pkg-config` 探测会直接失败；`release.yml` 的 Linux `test` 作业同样需要安装。
-- `test` 指定 `--bins`，明确测试对象为二进制 crate 的单元测试；现有测试全部位于纯逻辑模块的 `#[cfg(test)]` 中，无需显示器或 FFmpeg，但**仍需编译全部 crate 依赖**（GPUI、rfd 等），故必须安装上述系统库。
+- `clippy` 与 `test` 在编译前安装 Linux 系统开发库：`pkg-config libasound2-dev libwayland-dev libxkbcommon-dev libfreetype-dev libfontconfig1-dev libx11-dev`（提供 `alsa.pc`、`wayland-client.pc`、`freetype2.pc`、`fontconfig.pc`、`x11.pc` 等）。这些依赖来自 `cpal` 的 Linux ALSA 后端、`rfd` 的 Linux Wayland 后端与 GPUI 的字体/X11 栈，缺失时 `alsa-sys`、`wayland-sys` 等 `build.rs` 的 `pkg-config` 探测会直接失败；`release.yml` 的 Linux `test` 作业同样需要安装。
+- `test` 指定 `--bins`，明确测试对象为二进制 crate 的单元测试；现有测试全部位于纯逻辑模块的 `#[cfg(test)]` 中，无需显示器、音频设备或 FFmpeg，但**仍需编译全部 crate 依赖**（GPUI、rfd、cpal 等），故必须安装上述系统库。
 - `Cargo.toml` 中的 `windows` 依赖必须放在 `[target.'cfg(windows)'.dependencies]` 下。若声明为全局依赖，Linux 上会编译 `windows` → `windows-future` 并因 `windows_core::imp::IMarshal` / `marshaler` / `windows_threading::submit` 在非 Windows 平台缺失而报 E0425（PR #2 第二次运行暴露）。`raw-window-handle`、`rfd` 等跨平台 crate 保留在 `[dependencies]`。
 - `clippy` 使用 `--all-targets -D warnings`，warning 即失败；Linux 上不编译的 Windows 专属分支（`services/window.rs` 中 `#[cfg(target_os = "windows")]`）由 `windows-build` 的构建与测试覆盖。
 - 首次实测（PR #2）：`windows-build` 在 `windows-latest` 上 release 构建约 4 分钟、Windows 单元测试 38 个全部通过（测试步骤因需按 dev/test profile 重新编译依赖，耗时约 9 分钟），并成功上传 `frametale.exe`；Linux 端的 `clippy`/`test` 依次暴露两类问题并已修复：缺少 `libwayland-dev` 等系统库，以及 `windows` 依赖未按 target 隔离导致 `windows-future` 在 Linux 编译失败。
